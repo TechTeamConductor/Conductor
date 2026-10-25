@@ -379,6 +379,10 @@ export interface Run {
   resolverCrashRequeues?: number;
   /** Recovery ladder (Complete auto, schema v4): why the card waits instead of parking, and when it checks again. Engine-written only. */
   recovery?: RunRecovery;
+  /** D5: build folders of tampered attempts that could not be moved aside. Never deleted, never a builder folder again (kept across a Retry). */
+  keptBuildFolders?: string[];
+  /** D5: a tampered attempt whose backup failed; its folder is left untouched and the card waits until the backup works. */
+  tamperBackupPending?: string;
 }
 
 export interface RunMove {
@@ -695,7 +699,7 @@ export interface ApiRunSummary {
   /** M8-4 (N3c): while `awaiting_approval`, the plan has risk-rule hits that need the per-card confirmation; `false` otherwise. */
   risky: boolean;
   /** Recovery ladder (Complete auto): present while the card waits on it ("Self-recovering"). Fixed sentences and counters only. */
-  recovery?: { rung: 'wait'; attempt: number; nextAt: number; lastReason: string; placeholder: boolean } | null;
+  recovery?: { rung: 'wait' | 'switch'; attempt: number; nextAt: number; lastReason: string; placeholder: boolean } | null;
 }
 export interface ApiSession extends SessionRec {
   resumeCommand: string; // e.g. `cd '/path' && claude --resume <id>`
@@ -760,6 +764,8 @@ export interface ApiEngine {
   ignored?: { key: string; reason: string }[];
   /** Set when the board cannot be written (disk full, journal refused): effects stop retrying every tick until it recovers. */
   storageProblem?: string | null;
+  /** D5 / A2: the tool-ban file cannot be read or written, or a repository is quarantined after an unconfirmed restore (one line each). */
+  safetyProblems?: string[];
   /** The connectivity probe's last verdict is "offline" (M4). */
   offline?: boolean;
   paused: boolean;

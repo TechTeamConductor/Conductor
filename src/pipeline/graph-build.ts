@@ -13,7 +13,9 @@
 import { existsSync } from 'node:fs';
 import type { EmitEvent } from '../agents/claude.ts';
 import type { Role } from '../agents/roles.ts';
-import { route } from '../agents/routing.ts';
+import { route, type States } from '../agents/routing.ts';
+import type { ProviderId } from '../agents/providers/types.ts';
+import type { MetaFingerprint } from '../git/meta.ts';
 import { DEFAULT_ACCOUNT } from '../accounts/types.ts';
 import { providerLabel } from '../agents/providers/registry.ts';
 import type { AgentResult, GateComparison, GateDef, GateRun, ItemRun, LimitInfo, NextStep, Plan, RepoConfig, Run, StageName } from '../types.ts';
@@ -23,7 +25,7 @@ import { git, gitOk } from '../git/exec.ts';
 import { redact } from '../redact.ts';
 import { truncate } from '../util.ts';
 import type { PipelineCtx } from './context.ts';
-import { postBuildChecks, runBuild, type BuildInput, type Exemption } from './envelope.ts';
+import { isTamper, postBuildChecks, runBuild, type BuildInput, type Exemption, type TamperCode } from './envelope.ts';
 import { EMPTY_ATTEMPT_NOTE } from './selfheal.ts';
 import { effectiveFixtureRewrite, effectiveHeal } from '../policy/policy.ts';
 import { ANALYSIS_ROLES, ancestorsOf, itemMarker, newNonce, parseItemMarker, pickReadyBuilds, propagateBlocked, readySet, sanitizeLine, stripInvisible } from './graph.ts';
@@ -86,6 +88,12 @@ export interface GraphHost {
   /** One slot of `pipeline.maxParallel` for a build (shared by every run; null = the run was stopped while waiting). */
   buildSlot(key: string): Promise<(() => void) | null>;
   protectedPaths: string;
+  /** R-switch / D5: the route states this run's stage uses for `role` (switched states when a route over them exists). */
+  statesFor(run: Run, role: Role): States;
+  /** D5: a typed tamper from the envelope (ban count, discard the attempt, continue or wait). */
+  onTamper(key: string, o: { provider: ProviderId; code: TamperCode; reason: string; metaRestored?: boolean; metaBefore?: MetaFingerprint; buildWt: string }): Promise<void>;
+  /** The item's build folder: `<key>--<id>`, or a new `<id>-<n>` when a tampered folder had to be kept there. */
+  buildPath(run: Run, repo: RepoConfig, slot: string): string;
 }
 
 /** Cap a model-written note — the caps are applied by code, never trusted from the model. */
@@ -418,7 +426,7 @@ export class GraphBuilder {
     // 1) who builds it (nothing is recorded before this succeeds, so a refusal leaves the item pending)
     await h.c.freshHealth();
     const role: Role = it.loop > 1 ? 'debugging' : (it.role as Role);
-    const rt = route({ role, complexity: run.complexity, roles: cfg.roles, states: h.c.routeStates(role), now: h.c.clock.now(), label: providerLabel, rule: h.c.limitRule() });
+    const rt = route({ role, complexity: run.complexity, roles: cfg.roles, states: h.statesFor(run, role), now: h.c.clock.now(), label: providerLabel, rule: h.c.limitRule(), banned: h.c.bannedFor(run.repo) });
     if (!rt.ok) {
       if (rt.kind === 'paused') return h.pauseForLimit(key, { provider: rt.provider, account: rt.account, resetsAt: rt.pauseUntil, message: rt.reason }, role);
       return h.toNeedsHuman(key, rt.reason, 'build', undefined, undefined, 'no_route');
@@ -432,7 +440,7 @@ export class GraphBuilder {
     const release = await h.buildSlot(key);
     if (!release) return;
     const startHead = (await gitOk(run.worktree, ['rev-parse', 'HEAD'])).trim();
-    const wt = W.detachedBuildPath(repo, run.key, id, cfg.worktreeRoot);
+    const wt = h.buildPath(run, repo, id);
     const reuse = !!run.commitNote && existsSync(wt);
     try {
       if (!reuse) await W.openDetachedBuild(repo, wt, startHead);
@@ -517,6 +525,15 @@ export class GraphBuilder {
       case 'held': {
         // a safety stop (guard, protected paths, git settings): the whole run waits for a person; the item is not failed, just not done.
         // Complete auto: credential-shaped text that is only in tests/fixtures gets one rewrite instead.
+        if (isTamper(out.code)) {
+          // D5: the item goes back to pending (its folder is moved aside by onTamper; the next attempt opens a new one)
+          this.setItem(key, id, (x) => {
+            x.state = 'pending';
+            x.startHead = undefined;
+            x.nonce = undefined;
+          });
+          return await h.onTamper(key, { provider: cand.id, code: out.code, reason: out.reason, metaRestored: out.metaRestored, metaBefore: out.metaBefore, buildWt: wt }); // awaited: the finally removes the folder
+        }
         if (this.queueFixtureRewrite(key, id, out.reason)) return;
         this.setItem(key, id, (x) => {
           x.state = 'pending';
@@ -524,7 +541,7 @@ export class GraphBuilder {
           x.nonce = undefined;
           x.note = truncate(out.reason, 600);
         });
-        return h.toNeedsHuman(key, out.reason, 'build');
+        return h.toNeedsHuman(key, out.reason, 'build', undefined, undefined, out.code === 'isolation_pre' ? 'isolation_pre' : undefined);
       }
       case 'failed': {
         const res = out.res;
@@ -578,7 +595,7 @@ export class GraphBuilder {
       const after = h.run(key);
       const kept = after.graph?.items.find((i) => i.id === id);
       const keep = !!after.commitNote && kept?.state === 'pending';
-      if (!keep) await W.removeDetachedBuild(repo.path, wt).catch(() => undefined);
+      if (!keep && !(after.keptBuildFolders ?? []).includes(wt)) await W.removeDetachedBuild(repo.path, wt).catch(() => undefined); // a kept tampered folder is never removed
       release();
     }
   }

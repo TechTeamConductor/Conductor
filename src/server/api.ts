@@ -222,6 +222,7 @@ export class Api {
         pollSeconds: st.pollSeconds,
         ignored: st.ignored,
         storageProblem: st.storageProblem,
+        safetyProblems: st.safetyProblems ?? [],
         runMode: cfg.pipeline.runMode,
         runModeChangedAt: cfg.pipeline.runModeChangedAt ?? null,
         pushEffective: effectiveShip(cfg),
@@ -735,6 +736,15 @@ export class Api {
       return { json: { ok: true, item: it } };
     }
 
+    // D5 tool bans: a person's view and lift (strict body; the same loopback, Host/Origin and CSRF checks as every mutation)
+    if (method === 'GET' && path === '/api/tool-bans') return { json: { bans: this.d.engine.toolBans() } };
+    if (method === 'POST' && path === '/api/tool-bans/lift') {
+      if (!body || typeof body !== 'object' || Object.keys(body).some((k) => k !== 'repo' && k !== 'provider') || typeof body.repo !== 'string' || typeof body.provider !== 'string') {
+        throw new ApiFail(400, 'bad_request', 'Send {"repo": "<repository name>", "provider": "<tool id>"}.');
+      }
+      this.d.engine.liftToolBan(body.repo, body.provider as ProviderId);
+      return { json: { ok: true } };
+    }
     if (method === 'POST' && path === '/api/engine/pause') {
       if (typeof body.paused !== 'boolean') throw new ApiFail(400, 'bad_request', '"paused" must be true or false.');
       this.d.engine.setPaused(body.paused);

@@ -1,5 +1,6 @@
 import { join } from 'node:path';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { resolve as resolvePath } from 'node:path';
 import { tmpdir } from 'node:os';
 import { SUMMARY_SCHEMA } from '../context/summaries.ts';
 import type { ProviderId, Config, NextStep, RepoConfig, Run } from '../types.ts';
@@ -25,12 +26,14 @@ import { fixtureRewriteNote, testOrFixturePath } from '../git/fixture-hold.ts';
 import { pushRemoteOf } from '../config.ts';
 import { completeAutoOwnsPush, effectiveRecovery, effectiveShip } from '../policy/policy.ts';
 import * as Rec from './recovery.ts';
+import { ToolBans, type RepoId } from './bans.ts';
+import { metaFingerprint, sameFingerprint } from '../git/meta.ts';
 import type { Board, Project, WorkItem } from '../board/index.ts';
 import { BoardError } from '../board/index.ts';
 import { TAINTED_ACTORS } from '../board/types.ts';
 import { laneForRun } from '../board/lanes.ts';
 import { Effects } from './effects.ts';
-import { graphBudgets, nextBuildRole, projectItemLane } from './graph.ts';
+import { graphBudgets, projectItemLane } from './graph.ts';
 import { Semaphore } from './semaphore.ts';
 import { OfflineProbe, backoffFor, type Fetcher } from '../net/offline.ts';
 import { ContextService, type ContextLike } from '../context/service.ts';
@@ -134,6 +137,8 @@ export class Engine {
   readonly probe: OfflineProbe;
   private persistentDeps: { load(): PersistentState; save(s: PersistentState): void };
   private healthRefresh: (() => Promise<void>) | null = null;
+  /** D5 tool bans: engine-owned, outside every run record (src/pipeline/bans.ts). */
+  private bans: ToolBans;
   private healthSource: (() => Partial<Record<ProviderId, { found?: boolean; ok?: boolean; loggedIn?: boolean; version?: string }> | null | undefined>) | null = null;
 
   constructor(deps: EngineDeps) {
@@ -144,6 +149,7 @@ export class Engine {
     this.persistentDeps = deps.persistent ?? { load: loadState, save: saveState };
     this.effects = new Effects({ store: deps.store, board: deps.board, secrets: (r) => this.secretsFor(r), now: () => this.clock.now() });
     this.probe = new OfflineProbe({ fetcher: deps.offlineFetcher ?? null, now: () => this.clock.now() });
+    this.bans = new ToolBans();
     this.context = deps.context ?? new ContextService({ board: deps.board, getConfig: deps.getConfig, now: () => this.clock.now(), summarise: (prompt) => this.summariseCall(prompt) });
     this.stages = new Stages(this.makeCtx());
   }
@@ -166,6 +172,18 @@ export class Engine {
       emit: (key, ev) => this.emit(key, ev),
       hist: (key, text) => this.d.store.update(key, (r) => void r.history.push({ ts: this.clock.now(), text })),
       routeStates: (role) => this.routeStates(role),
+      bannedFor: (repo) => this.bannedIn(repo),
+      recordTamper: (repo, provider, code) => {
+        const id = this.repoId(repo);
+        if (!id) throw new Error(`repository "${repo}" is not registered`);
+        return this.bans.record(id, provider, code, this.clock.now());
+      },
+      quarantineRepo: (repo, q) => {
+        const id = this.repoId(repo);
+        if (id) this.bans.quarantine(id, { ...q, since: this.clock.now() });
+      },
+      repoQuarantined: (repo) => this.repoQuarantined(repo),
+      flushBans: () => this.bans.flush(),
       freshHealth: () => this.freshHealth(),
       providerPause: (ref, until, reason) => this.accountPause(ref, until, reason),
       pausedUntil: (ref) => this.activePause(accountKey(ref)),
@@ -339,7 +357,7 @@ export class Engine {
       // code review N6: re-queue only a run that is still in flight — a concurrent needs_human / awaiting_approval / pause is never overwritten
       if (!run || (run.status !== 'running' && run.status !== 'queued')) continue;
       const role = this.roleFor(run);
-      const r = role ? route({ role, complexity: run.complexity, roles: this.d.getConfig().roles, states: this.routeStates(role), now: this.clock.now(), label: providerLabel, rule: effectiveLimitRule(this.d.getConfig()) }) : null;
+      const r = role ? route({ role, complexity: run.complexity, roles: this.d.getConfig().roles, states: this.routeStates(role), now: this.clock.now(), label: providerLabel, rule: effectiveLimitRule(this.d.getConfig()), banned: this.bannedIn(run.repo) }) : null;
       const nextWho = r?.ok ? this.d.agents.accountLabel(r.candidates[0]!.id, r.candidates[0]!.account) : 'the next available account';
       const note = `${label} was removed, so this stage started again on ${nextWho}.`;
       this.d.store.update(key, (x) => {
@@ -514,6 +532,7 @@ export class Engine {
       rec = Rec.ungate(rec); // cleared: the stop's own code decides below (a placeholder stays a placeholder)
     }
     const wait = rec0.gate ? { kind: 'wait' as const, ungate: true as const } : { kind: 'wait' as const };
+    if (rec.code === 'tamper') return (await this.stages.tamperCleared(r.key)) ? { kind: 'resume' } : wait; // D5 wait (cheap checks only)
     if (rec.placeholder || rec.class !== 'transient') return wait; // A2/A3 PLACEHOLDER: switch, fresh, secret, tamper and unnamed stops wait here
     switch (rec.code) {
       case 'restart_guard':
@@ -527,12 +546,18 @@ export class Engine {
         return (await network()) === 'offline' ? wait : { kind: 'resume' };
       case 'no_route':
       case 'agent_start':
+      case 'isolation_pre':
       case 'limit_cap': {
         if (!Rec.resumable(r.next)) return wait;
         const role = this.roleFor(r);
         if (!role) return wait;
         await this.freshHealth().catch(() => undefined);
-        const rt = route({ role, complexity: r.complexity, roles: this.d.getConfig().roles, states: this.routeStates(role), now, label: providerLabel, rule: effectiveLimitRule(this.d.getConfig()) });
+        // the same choice the stage makes: the switched states first (avoided tools out, nothing weaker), else the plain route; banned tools never
+        const plain = this.routeStates(role);
+        const at = (states: States) => route({ role, complexity: r.complexity, roles: this.d.getConfig().roles, states, now, label: providerLabel, rule: effectiveLimitRule(this.d.getConfig()), banned: this.bannedIn(r.repo) });
+        const sw = Rec.switchStates(plain, r.recovery?.avoid, role);
+        const swr = sw ? at(sw) : null;
+        const rt = swr && (swr.ok || swr.kind === 'paused') ? swr : at(plain);
         // a route that is only paused by a limit resumes too: the scheduler then turns it into an ordinary limit pause
         return rt.ok || rt.kind === 'paused' ? { kind: 'resume' } : wait;
       }
@@ -601,6 +626,7 @@ export class Engine {
       }
     }
     // 2c. Recovery ladder: due waits get their cheap check here (never an agent); the scheduler below never starts a waiting card
+    await this.quarantineTick().catch((e) => log.warn(`quarantine check failed: ${errMsg(e)}`));
     await this.recoveryTick().catch((e) => log.warn(`recovery check failed: ${errMsg(e)}`));
     // 3. claims
     const runKeys = new Set(this.d.store.list().map((r) => r.key));
@@ -921,35 +947,21 @@ export class Engine {
 
   // ───────────────────────── scheduling ─────────────────────────
   private roleFor(run: Run): Role | null {
-    switch (run.next) {
-      case 'plan':
-        return 'planning';
-      case 'plan_review':
-        return 'review';
-      case 'verify':
-        return 'verification';
-      case 'build': {
-        const gr = nextBuildRole(run.graph);
-        if (gr !== undefined) return gr; // a task graph under construction: the role of its next task
-        return run.loop > 1 || run.bugs.some((b) => b.status === 'open') ? 'debugging' : 'implementation';
-      }
-      default:
-        return null;
-    }
+    return Rec.roleOf(run); // one definition, shared with the Recovery ladder's R-switch
   }
 
   /** The run waits only when EVERY account that may take its next step is at a usage limit (v1 semantics, chain- and account-aware). */
   private blockedByPause(run: Run, statesFor: (role: Role) => States = (role) => this.routeStates(role)): { until: number } | null {
     const role = this.roleFor(run);
     if (!role) return null;
-    const r = route({ role, complexity: run.complexity, roles: this.d.getConfig().roles, states: statesFor(role), now: this.clock.now(), label: providerLabel, rule: effectiveLimitRule(this.d.getConfig()) });
+    const r = route({ role, complexity: run.complexity, roles: this.d.getConfig().roles, states: statesFor(role), now: this.clock.now(), label: providerLabel, rule: effectiveLimitRule(this.d.getConfig()), banned: this.bannedIn(run.repo) });
     return !r.ok && r.kind === 'paused' ? { until: r.pauseUntil } : null;
   }
   /** Who would take the run's next step right now (for the "continues on …" line). */
   private nextLabel(run: Run, statesFor: (role: Role) => States): string | null {
     const role = this.roleFor(run);
     if (!role) return null;
-    const r = route({ role, complexity: run.complexity, roles: this.d.getConfig().roles, states: statesFor(role), now: this.clock.now(), label: providerLabel, rule: effectiveLimitRule(this.d.getConfig()) });
+    const r = route({ role, complexity: run.complexity, roles: this.d.getConfig().roles, states: statesFor(role), now: this.clock.now(), label: providerLabel, rule: effectiveLimitRule(this.d.getConfig()), banned: this.bannedIn(run.repo) });
     return r.ok ? this.d.agents.accountLabel(r.candidates[0]!.id, r.candidates[0]!.account) : null;
   }
   /** B3c: a limit pause (also records written before M8-3 without a kind, unless they are offline pauses). A `recovery` wait is never one (C11). */
@@ -995,6 +1007,7 @@ export class Engine {
       if (r.status !== 'queued' && r.status !== 'paused') continue;
       // Recovery ladder: a waiting card is never started from here. Only `recoveryTick`'s passed check makes it queued again (C11).
       if (Rec.waiting(r)) continue;
+      if (this.repoQuarantined(r.repo)) continue; // A2-1: no agent job starts in a quarantined repository
       const blocked = this.blockedByPause(r, statesFor);
       if (blocked) {
         if (r.status !== 'paused') {
@@ -1195,6 +1208,85 @@ export class Engine {
     await this.rerunFromHuman(key);
   }
 
+  /** D5: a registered repository as the ban store names it — its REAL path is the key (Reviewer A2-2); null when it is not registered. */
+  private repoId(name: string): RepoId | null {
+    const repo = this.d.getConfig().repos.find((r) => r.name === name);
+    if (!repo) return null;
+    let path: string;
+    try {
+      path = realpathSync(repo.path);
+    } catch {
+      path = resolvePath(repo.path);
+    }
+    return { name: repo.name, path };
+  }
+  private bannedIn(name: string): ProviderId[] {
+    const id = this.repoId(name);
+    return id ? this.bans.banned(id) : this.bans.isCorrupt() ? [...PROVIDER_IDS] : [];
+  }
+  /** A repository whose git settings were not confirmed restored after a tamper (A2-1): no agent job starts and nothing is pushed there. */
+  private repoQuarantined(name: string): boolean {
+    const id = this.repoId(name);
+    return id ? this.bans.quarantined(id) !== null : false;
+  }
+  /** Ship pushes nothing in a quarantined repository, nor anywhere while the ban file is unreadable (its quarantines cannot be known). */
+  private shipBlocked(name: string): boolean {
+    return this.repoQuarantined(name) || this.bans.isCorrupt();
+  }
+
+  /**
+   * A2-1: each quarantined repository gets a cheap compare (at most once a minute): the live git settings/hooks against the fingerprint from
+   * before the run that tampered. Equal ⇒ released. Never re-runs a restore and never starts an agent. Also writes a ban record a failed write
+   * left in memory.
+   */
+  private async quarantineTick(): Promise<void> {
+    this.bans.flush();
+    const now = this.clock.now();
+    for (const id of this.bans.quarantinedRepos()) {
+      const q = this.bans.quarantined(id);
+      if (!q) continue;
+      if (now - (this.quarantineChecked.get(id.path) ?? 0) < 60_000) continue;
+      this.quarantineChecked.set(id.path, now);
+      const repo = this.d.getConfig().repos.find((r) => this.repoId(r.name)?.path === id.path);
+      if (!repo) continue;
+      try {
+        if (sameFingerprint(metaFingerprint(await snapshotGitMeta(repo.path)), q.fingerprint)) {
+          this.bans.release(id);
+          log.info(`${repo.name}: git settings match their pre-run state again; quarantine released`);
+          this.changed();
+        }
+      } catch (e) {
+        log.warn(`${repo.name}: quarantine check failed: ${errMsg(e)}`);
+      }
+    }
+  }
+  private quarantineChecked = new Map<string, number>();
+
+  /** D5: every recorded tamper count and ban (repository, tool). Read-only view for the dashboard/API. */
+  toolBans(): ReturnType<ToolBans['list']> {
+    return this.bans.list();
+  }
+
+  /**
+   * D5: a PERSON lifts a tool's ban in one repository (dashboard/API only, behind the server's loopback, Host/Origin and CSRF checks). Never
+   * called by the resolver, the Recovery ladder, the importer or a backup restore. The tool's count starts again from zero.
+   */
+  liftToolBan(repo: string, provider: ProviderId): void {
+    const id = this.repoId(repo);
+    if (!id) throw new EngineError('bad_repo', 'Unknown repository.');
+    if (!(PROVIDER_IDS as readonly string[]).includes(provider)) throw new EngineError('bad_request', 'Unknown tool.');
+    let lifted: boolean;
+    try {
+      lifted = this.bans.lift(id, provider, this.clock.now());
+    } catch (e) {
+      throw new EngineError('bad_state', errMsg(e));
+    }
+    if (!lifted) throw new EngineError('missing', 'That tool has no tamper record in this repository.');
+    log.info(`tool ban lifted by a person: ${provider} in ${repo}`);
+    this.changed();
+    this.tickSoon();
+  }
+
   resume(key: string): void {
     const run = this.d.store.get(key);
     if (!run) throw new EngineError('missing', 'Unknown run.');
@@ -1341,7 +1433,7 @@ export class Engine {
     if (!this.shipEffective()) return [];
     const now = this.clock.now();
     const pushing = new Set(this.d.getConfig().repos.filter((r) => pushRemoteOf(r) !== null).map((r) => r.name)); // a repository set to never push is never tried
-    return this.d.store.list().filter((r) => pushing.has(r.repo) && r.status === 'ready' && !r.pushedAt && !r.answered && !!r.commitSha && (!r.shipHold || now - r.shipHold.at >= SHIP_RETRY_MS));
+    return this.d.store.list().filter((r) => pushing.has(r.repo) && !this.shipBlocked(r.repo) && r.status === 'ready' && !r.pushedAt && !r.answered && !!r.commitSha && (!r.shipHold || now - r.shipHold.at >= SHIP_RETRY_MS));
   }
 
   /** Repositories where a card waits for Ship right now (the job-start gate in `schedule`). */
@@ -1420,6 +1512,8 @@ export class Engine {
     };
     const repo = cfg.repos.find((r) => r.name === run!.repo);
     if (!repo) return hold('This card’s repository is not registered, so nothing is pushed.');
+    // A2-1: a repository whose git settings were not confirmed restored after a tamper never pushes (automatic or by a person)
+    if (this.shipBlocked(repo.name)) return manual ? 'Nothing is pushed: this repository is quarantined (after a tool tampered with it, its git settings or hooks do not match their earlier state yet), or the tool-ban file cannot be read.' : null;
     const remote = pushRemoteOf(repo);
     if (!remote) return manual ? hold('This repository is set to never push (no push remote).') : null; // per-repo kill switch
     if (manual && !run.shipIdentity) {
@@ -1647,6 +1741,7 @@ export class Engine {
       offline: this.probe.last()?.state === 'offline' && this.clock.now() - (this.probe.last()?.at ?? 0) < 60_000,
       lastPollError: storageProblem,
       storageProblem,
+      safetyProblems: [...this.bans.problems(), ...this.bans.quarantinedRepos().map((r) => `${r.name} is quarantined: a tool changed its git settings or hooks and Conductor could not confirm they are back. No agent runs and nothing is pushed there until they match their earlier state again.`)],
       pollSeconds: TICK_MS / 1000,
       ignored: [...this.ignored],
       now,

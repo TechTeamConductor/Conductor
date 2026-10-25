@@ -14,7 +14,7 @@ import { gitOk } from '../git/exec.ts';
 import { scanBranchForSecrets } from '../git/branchscan.ts';
 import type { ScanEnvEntry } from '../git/branchscan.ts';
 import { testOrFixturePath } from '../git/fixture-hold.ts';
-import { revertGitMeta, snapshotGitMeta } from '../git/meta.ts';
+import { diffGitMeta, metaFingerprint, revertGitMeta, snapshotGitMeta, type MetaFingerprint } from '../git/meta.ts';
 import { errMsg, truncate } from '../util.ts';
 import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -54,8 +54,21 @@ export function buildEligibility(p: Provider): BuildEligibility {
   return { ok: true };
 }
 
+/**
+ * Typed tamper codes (no-human-stops A2, Security R3 / A1-2), set by code on EVERY builder exit path (finished, failed, thrown, aborted):
+ * the git settings/hooks changed (`revertGitMeta` found and undid a difference), the provider's guard failed its check, or an isolation
+ * failure reported after the tool ran. Never derived from agent output.
+ */
+export type TamperCode = 'tamper_git_meta' | 'tamper_guard' | 'tamper_isolation';
+export const TAMPER_CODES: ReadonlySet<string> = new Set<TamperCode>(['tamper_git_meta', 'tamper_guard', 'tamper_isolation']);
+export const isTamper = (c: unknown): c is TamperCode => typeof c === 'string' && TAMPER_CODES.has(c);
+/** `isolation_pre`: an isolation check failed BEFORE the tool started: a wait, never a tamper, never counted toward a ban (Reviewer R3). */
+export type HeldCode = TamperCode | 'isolation_pre';
+
 export type BuildOutcome =
-  | { kind: 'held'; reason: string } // needs a human; nothing was committed by Conductor
+  /** needs a human (Per settings); nothing was committed by Conductor. `code` names tamper / pre-start isolation; `metaRestored` = the git
+   *  settings and hooks were compared again after the restore and match the pre-run snapshot. */
+  | { kind: 'held'; reason: string; code?: HeldCode; metaRestored?: boolean; /** tamper only: the pre-run git settings/hooks, kept for the repo quarantine's cheap check */ metaBefore?: MetaFingerprint }
   | { kind: 'failed'; res: AgentResult; provider: ProviderId } // the provider returned an error result (limit / aborted / spawn / agent …)
   | { kind: 'nothing'; res: AgentResult } // the builder produced no change for Conductor to commit
   | { kind: 'hook'; detail: string } // the repository's commit hook rejected the build (feedback for the next loop)
@@ -149,7 +162,7 @@ export async function runBuild(i: BuildInput): Promise<BuildOutcome> {
   try {
     acctEnv = i.account && i.account.provider !== provider.id ? (() => { throw new AccountIsolationError('an account of another tool'); })() : accountBuildEnv(i.account);
   } catch (e) {
-    return { kind: 'held', reason: isolationMessage(`added ${label}`, e instanceof AccountIsolationError ? e.cls : 'an account folder that could not be checked') };
+    return { kind: 'held', code: 'isolation_pre', reason: isolationMessage(`added ${label}`, e instanceof AccountIsolationError ? e.cls : 'an account folder that could not be checked') };
   }
 
   // HEAD before the builder runs. Scope is judged from here, so protected files already on the branch are not blamed on this attempt.
@@ -169,26 +182,53 @@ export async function runBuild(i: BuildInput): Promise<BuildOutcome> {
   } catch (e) {
     thrown = { e };
   }
-  const tampered = await revertGitMeta(snap).catch(() => []);
-  if (thrown) {
-    if (tampered.length) i.onEvent({ agent: 'conductor', stage: 'build', kind: 'note', text: `${label} crashed after changing git settings/hooks (${tampered.slice(0, 4).join(', ')}) — Conductor restored them.` });
-    throw thrown.e;
-  }
-  i.onResult(res!);
-  if (tampered.length) return { kind: 'held', reason: `The builder changed git settings/hooks (${tampered.slice(0, 4).join(', ')}). Conductor restored them; review the worktree before continuing.` };
-
-  // 5 — the provider's guard must be intact (fail closed on a throw). Checked on a FAILED result too (Security A1-1): a builder that tampers
-  // with the guard and then reports a start failure is held as a tamper, never classed by its error kind.
-  if (b.guard) {
+  // a restore that cannot even run is treated as a tamper (fail closed), never as "nothing changed"
+  const tampered = await revertGitMeta(snap).catch((e) => [`git settings could not be compared (${truncate(errMsg(e), 80)})`]);
+  // D5: the restored settings and hooks must match the pre-run snapshot before anything else runs in this repository
+  const restored = async (): Promise<boolean> => {
+    try {
+      return diffGitMeta(snap, await snapshotGitMeta(i.repoPath)).length === 0;
+    } catch {
+      return false;
+    }
+  };
+  const metaHeld = async (crashed: boolean): Promise<BuildOutcome> => ({
+    kind: 'held',
+    code: 'tamper_git_meta',
+    metaRestored: await restored(),
+    metaBefore: metaFingerprint(snap),
+    reason: `The builder changed git settings/hooks (${tampered.slice(0, 4).join(', ')})${crashed ? ' and then crashed' : ''}. Conductor restored them; review the worktree before continuing.`,
+  });
+  // 5 — the provider's guard must be intact (fail closed on a throw). Checked on EVERY exit path (Security A1-1 / A1-2): ok, failed, aborted and
+  // thrown, so a builder that tampers and then fails, is stopped or crashes is held as a tamper, never classed by its error kind.
+  const guardHeld = async (): Promise<BuildOutcome | null> => {
+    if (!b.guard) return null;
     let chk: { ok: boolean; detail: string };
     try {
       chk = await b.verifyGuard!(prep, { worktree: i.worktree });
     } catch (e) {
       chk = { ok: false, detail: `the guard check itself failed: ${truncate(errMsg(e), 120)}` };
     }
-    if (!chk.ok) return { kind: 'held', reason: `The builder tampered with the no-push guard (${chk.detail}). Review the worktree before continuing.` };
+    return chk.ok ? null : { kind: 'held', code: 'tamper_guard', metaRestored: await restored(), metaBefore: metaFingerprint(snap), reason: `The builder tampered with the no-push guard (${chk.detail}). Review the worktree before continuing.` };
+  };
+  if (thrown) {
+    if (tampered.length) {
+      i.onEvent({ agent: 'conductor', stage: 'build', kind: 'note', text: `${label} crashed after changing git settings/hooks (${tampered.slice(0, 4).join(', ')}) — Conductor restored them.` });
+      return metaHeld(true);
+    }
+    const g = await guardHeld();
+    if (g) return g;
+    throw thrown.e;
   }
-  if (!res!.ok) return { kind: 'failed', res: res!, provider: provider.id };
+  i.onResult(res!);
+  if (tampered.length) return metaHeld(false);
+  const g = await guardHeld();
+  if (g) return g;
+  if (!res!.ok) {
+    // an isolation failure the tool reported: before it started (no process ⇒ no exit code) is a wait; after it ran is a tamper
+    if (res!.errorKind === 'isolation' && res!.exitCode !== null && res!.exitCode !== undefined) return { kind: 'held', code: 'tamper_isolation', metaRestored: await restored(), metaBefore: metaFingerprint(snap), reason: `${label} reported an isolation failure after it ran: ${truncate(res!.error ?? 'isolation', 200)}` };
+    return { kind: 'failed', res: res!, provider: provider.id };
+  }
 
   // 6 — Conductor commits (secret + scope guard), never the builder
   const committed = await W.commitAll({ worktree: i.worktree, message: `${i.subject}\n\nBuilt by Conductor (${label}). Plan rev ${i.rev}.${i.trailer ? `\n${i.trailer.replace(/[\r\n]+/g, ' ')}` : ''}`, secrets: i.secrets, ...(i.deferFixtureShapes ? { deferFixtureShapes: true } : {}) });

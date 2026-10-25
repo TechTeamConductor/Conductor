@@ -462,6 +462,29 @@ async function removeDetachedUnlocked(repoRoot: string, dest: string): Promise<v
   await git(repoRoot, ['worktree', 'prune']);
 }
 
+/**
+ * D5 / N7: move a detached build directory aside (`git worktree move`), never delete it. The new name is next to it, suffixed
+ * `.discarded-<n>`; it is never a builder folder again (`detachedBuildPath` never names it). Returns the new path.
+ */
+export async function moveDetachedAside(repoRoot: string, dest: string): Promise<string> {
+  const root = await realpath(repoRoot);
+  return withRepoLock(root, async () => {
+    const all = await listWorktrees(root);
+    const main = all[0];
+    const real = await realpathLoose(dest);
+    const reg = all.find((w) => w.path === real || w.path === dest);
+    if (!reg) throw new Error('the build folder is not a registered worktree');
+    if (main && reg.path === main.path) throw new Error('refusing to move the main working tree');
+    for (let n = 1; n < 1000; n++) {
+      const to = `${reg.path}.discarded-${n}`;
+      if (await exists(to)) continue;
+      await gitOk(root, ['worktree', 'move', '--', reg.path, to]);
+      return to;
+    }
+    throw new Error('too many discarded build folders');
+  });
+}
+
 /** Remove a detached build directory. Never deletes a branch. */
 export async function removeDetachedBuild(repoRoot: string, dest: string): Promise<void> {
   const root = await realpath(repoRoot);

@@ -62,7 +62,7 @@ export interface Candidate {
    */
   crossOnLimit: boolean;
 }
-export type SkipKind = 'gate' | 'limit' | 'auth' | 'missing' | 'model' | 'disabled' | 'build-unverified';
+export type SkipKind = 'gate' | 'limit' | 'auth' | 'missing' | 'model' | 'disabled' | 'build-unverified' | 'banned';
 export interface Skipped {
   id: ProviderId;
   /** M8-3: the account (absent for gate/complexity skips, which are per tool). */
@@ -106,7 +106,11 @@ const implicitAccounts = (s: ProviderState): readonly AccountState[] => [{ id: D
 /** A sign-in that could run if it were healthy (S-set, §2.2 step 5): default accounts, and named ones whose last check said signed in. */
 const credentialed = (a: AccountState): boolean => a.isDefault || a.auth === 'ok';
 
-export function route(input: { role: Role; complexity?: Complexity; roles: Roles; states: States; now: number; label?: (id: ProviderId) => string; rule?: LimitRule }): Route {
+/**
+ * `banned` (no-human-stops D5): tools banned in the run's repository after tampering twice. For a write-capable role (ROLE_NEEDS build) they are
+ * never a candidate, whatever the chain, the complexity pick or the accounts say. Read-only roles ignore it.
+ */
+export function route(input: { role: Role; complexity?: Complexity; roles: Roles; states: States; now: number; label?: (id: ProviderId) => string; rule?: LimitRule; banned?: readonly ProviderId[] }): Route {
   const { role, complexity, roles, states, now } = input;
   const label = input.label ?? ((x: ProviderId) => x);
   const rule: LimitRule = input.rule ?? 'switch';
@@ -117,16 +121,18 @@ export function route(input: { role: Role; complexity?: Complexity; roles: Roles
 
   // capability / tier gate — a provider that may not hold this role is never run, whatever is left (Security 6)
   const eligible: ProviderId[] = [];
+  const banned = ROLE_NEEDS[role].build ? new Set<ProviderId>(input.banned ?? []) : new Set<ProviderId>();
   for (const id of chain) {
     const why = ineligibleReason(role, id, states[id], label);
     if (why) skipped.push({ id, why, kind: 'gate' });
+    else if (banned.has(id)) skipped.push({ id, why: `${label(id)} is banned from writing code in this repository after it tampered twice.`, kind: 'banned' });
     else eligible.push(id);
   }
 
   // complexity pick: first, but only after the plan exists, only if it is itself eligible, and NEVER at a lower isolation tier than the chain head
   let pick: ProviderId | null = null;
   const want = complexity && POST_PLAN.has(role) ? cfg?.autoByComplexity?.[complexity] : undefined;
-  if (want && Object.hasOwn(states, want)) {
+  if (want && Object.hasOwn(states, want) && !banned.has(want)) {
     const why = ineligibleReason(role, want, states[want], label);
     const head = eligible[0];
     if (why) skipped.push({ id: want, why: `complexity pick: ${why}`, kind: 'gate' });

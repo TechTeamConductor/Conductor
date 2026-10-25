@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { git, gitOk } from './exec.ts';
@@ -61,6 +62,22 @@ export function diffGitMeta(a: GitMeta, b: GitMeta): string[] {
   }
   return out;
 }
+
+/**
+ * A storable fingerprint of a snapshot (no-human-stops A2-1): the dangerous config keys with their values, and each hook's sha256. Engine state
+ * keeps it for a repository whose restore after a tamper could not be confirmed, so a later cheap check can compare without re-running a revert.
+ */
+export interface MetaFingerprint {
+  config: [string, string[]][];
+  hooks: [string, string][];
+}
+export function metaFingerprint(m: GitMeta): MetaFingerprint {
+  return {
+    config: [...m.config.entries()].map(([k, v]) => [k, [...v]] as [string, string[]]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
+    hooks: [...m.hooks.entries()].map(([f, b]) => [f, createHash('sha256').update(b).digest('hex')] as [string, string]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
+  };
+}
+export const sameFingerprint = (a: MetaFingerprint, b: MetaFingerprint): boolean => JSON.stringify(a) === JSON.stringify(b);
 
 /** Compare to the snapshot, UNDO every difference, and return what was changed (empty = nothing happened). */
 export async function revertGitMeta(snap: GitMeta): Promise<string[]> {

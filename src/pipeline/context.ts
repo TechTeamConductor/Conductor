@@ -12,6 +12,8 @@ import type { AccountRef } from '../accounts/types.ts';
 import type { LimitRule } from '../accounts/limit-rule.ts';
 import type { Role } from '../agents/roles.ts';
 import type { ScanEnvEntry } from '../git/branchscan.ts';
+import type { TamperCode } from './envelope.ts';
+import type { MetaFingerprint } from '../git/meta.ts';
 
 /** Everything stage logic needs from the engine. Keeps `stages.ts` testable and free of polling concerns. */
 export interface PipelineCtx {
@@ -39,6 +41,15 @@ export interface PipelineCtx {
   pausedUntil(ref: AccountRef): { until: number; reason: string } | null;
   /** Provider capabilities + CLI-reported health + pauses + accounts, as the router wants them (`role` ⇒ offersModel per account). */
   routeStates(role?: Role): States;
+  /** D5: tools banned from every write-capable role in this repository (engine-owned state; read-only view). */
+  bannedFor(repo: string): readonly ProviderId[];
+  /** D5: record one tamper (typed code from the envelope) by a tool in a repository. Engine code only; never on the resolver host. */
+  recordTamper(repo: string, provider: ProviderId, code: TamperCode): { tampers: number; banned: boolean; newlyBanned: boolean; persisted: boolean };
+  /** A2-1: hold the repository (no agent job, no push) until its live git settings match `fingerprint` again. Engine code only. */
+  quarantineRepo(repo: string, q: { key: string; provider: ProviderId; code: TamperCode; fingerprint: MetaFingerprint }): void;
+  repoQuarantined(repo: string): boolean;
+  /** Write a tamper record a failed write left in memory. True when nothing is pending. */
+  flushBans(): boolean;
   /** M8-3 (C1): the ONLY source of the limit rule for stages — `effectiveLimitRule(cfg)`. */
   limitRule(): LimitRule;
   /** M8-3: an attempt of run `key` starts on this account (records `run.account`; removal ⇒ restart). */

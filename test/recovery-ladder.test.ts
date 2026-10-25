@@ -2,7 +2,7 @@
 // Fake agents only (no network, no quota). Every CONDUCTOR_HOME is a throw-away temp folder (test/preload.ts enforces it).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeHarness, TestClock, type Harness } from './helpers/harness.ts';
@@ -387,7 +387,7 @@ test('A1 static: needs_human is written only behind the Complete auto check (eff
 
 test('A1 static, mutation-checked: removing either Complete auto check is caught', () => {
   const stagesSrc = readFileSync(join(ROOT, 'src/pipeline/stages.ts'), 'utf8');
-  const a = stagesSrc.replace(/    if \(effectiveRecovery\(this\.c\.cfg\(\)\)\) return this\.enterRecovery\([^\n]*\n/, '');
+  const a = stagesSrc.replace(/    if \(effectiveRecovery\(this\.c\.cfg\(\)\)\) return this\.toLadder\([^\n]*\n/, ''); // A2: toLadder = R-switch, then the wait
   assert.notEqual(a, stagesSrc, 'the toNeedsHuman guard was found');
   assert.equal(unguarded(a).length, 1);
   const b = stagesSrc.replace(/    if \(effectiveRecovery\(this\.c\.cfg\(\)\)\) \{\n      \/\/ S28[\s\S]*?return;\n    \}\n/, '');
@@ -396,22 +396,25 @@ test('A1 static, mutation-checked: removing either Complete auto check is caught
 });
 
 // ───────────────────────────── Security A1-1: guard tamper on a failed build ─────────────────────────────
-test('A1 (Security A1-1, mutation-checked): a builder that tampers with the guard, then fakes a spawn failure, is held as a tamper and never gets a second build', async () => {
+test('A1 (Security A1-1, mutation-checked; updated for A2 D5): a builder that tampers with the guard, then fakes a spawn failure, is held as a tamper (never agent_start); after its one fresh retry it is banned and never builds again', async () => {
+  const { ToolBans, toolBansFile } = await import('../src/pipeline/bans.ts');
   for (const op of [{ tamperGuard: true }, { deleteGuard: true }]) {
     const clock = new TestClock(8_000_000);
     const h = await harness('complete-auto', { clock });
     try {
-      h.scenario({ cursor: { '*': { build: [{ ...op, failAfter: 'Error: Cannot find module native binary (ENOENT)' }, {}] } } });
+      const bad = { ...op, failAfter: 'Error: Cannot find module native binary (ENOENT)' };
+      h.scenario({ cursor: { '*': { build: [bad, bad, {}] } } });
       const key = h.issue('Guard tamper then spawn');
       await h.settle();
       const rec = recovering(h.run(key), undefined, JSON.stringify(op));
       assert.notEqual(rec.code, 'agent_start', 'the error kind never classes a tamper');
-      assert.equal(rec.placeholder, true);
-      assert.match(rec.reason, /tampered with the no-push guard/);
+      assert.equal(rec.code, 'no_route', 'banned after the second tamper: no build tool left');
+      assert.ok(h.run(key).history.filter((l) => /^Tamper \(tamper_guard\) by Cursor/.test(l.text)).length === 2);
+      assert.deepEqual(new ToolBans(toolBansFile(h.home)).banned({ name: 'demo', path: realpathSync(h.repoDir) }), ['cursor']);
       const builds = () => h.calls().filter((c) => c.who === 'cursor' && c.stage === 'build').length;
-      assert.equal(builds(), 1);
+      assert.equal(builds(), 2, 'D5: one fresh retry, then the ban');
       for (let i = 0; i < 8; i++) { clock.advance(61 * MIN); await h.engine.tick(); await h.engine.idle(); }
-      assert.equal(builds(), 1, 'no second build over many ticks');
+      assert.equal(builds(), 2, 'no further build over many ticks');
       assert.equal(h.run(key).commitSha, undefined);
     } finally {
       await h.cleanup();

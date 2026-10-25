@@ -26,13 +26,15 @@ import { RESOLVER_MAX_AGENT_RUNS } from './resolver-limits.ts';
 import { projectKeyOf } from '../context/service.ts';
 import { buildGraph, graphBudgets, isGraphPlan, itemsOf, sanitizeLine, topoOrder, validateTaskGraph } from './graph.ts';
 import { GraphBuilder } from './graph-build.ts';
-import { exemptPaths, planListed, postBuildChecks, runBuild, type BuildInput, type Exemption } from './envelope.ts';
+import { exemptPaths, isTamper, planListed, postBuildChecks, runBuild, type BuildInput, type Exemption, type TamperCode } from './envelope.ts';
+import { BAN_AFTER } from './bans.ts';
 import { providerLabel } from '../agents/providers/registry.ts';
 import type { ProviderId } from '../agents/providers/types.ts';
 import type { Role } from '../agents/roles.ts';
 import type { Consumer } from '../context/pack.ts';
 import { OFFLINE_EPISODE_CAP, OFFLINE_RUN_CEILING_MS, backoffFor } from '../net/offline.ts';
-import { route } from '../agents/routing.ts';
+import { route, type States } from '../agents/routing.ts';
+import type { MetaFingerprint } from '../git/meta.ts';
 import { DEFAULT_ACCOUNT, type AccountRef } from '../accounts/types.ts';
 import type { PipelineCtx } from './context.ts';
 import { ITEM_NOTE_SCHEMA, PLAN_REVIEW_SCHEMA, PLAN_SCHEMA, VERDICT_SCHEMA } from './schemas.ts';
@@ -131,6 +133,9 @@ export class Stages {
         return called.kind === 'ok' ? { kind: 'ok', json: called.json } : { kind: 'stop', hold: called.hold };
       },
       applyHold: (k, hold) => this.applyHold(k, hold),
+      statesFor: (r, role) => this.statesFor(r, role),
+      onTamper: (k, o) => this.onTamper(k, o),
+      buildPath: (r, repo, slot) => this.buildPath(r, repo, slot),
       looksOffline: (res) => this.looksOffline(res),
       refundRun: (k) => this.patch(k, (r) => void (r.agentRuns = Math.max(0, r.agentRuns - 1))),
       analysisSlot: (k) => ctx.analysisSlot(ctx.signal(k)),
@@ -304,7 +309,7 @@ export class Stages {
     if (origin === 'ship') return;
     // Complete auto: no stop waits for a person. The card waits on the Recovery ladder instead (the class comes from codes, never from text).
     // the resolver's hourly cap is a gate in front of the stop's own code, never a replacement for it (code review A1-1)
-    if (effectiveRecovery(this.c.cfg())) return this.enterRecovery(key, reasonRaw, origin, Rec.codeFor(ladder, cause), undefined, hourlyCap ? 'resolver_cap' : undefined);
+    if (effectiveRecovery(this.c.cfg())) return this.toLadder(key, reasonRaw, origin, Rec.codeFor(ladder, cause), hourlyCap);
     const now = this.c.clock.now();
     const secrets = this.c.secretsFor(this.run(key));
     const reason = redact(reasonRaw, secrets); // agent/gate text can carry secrets into the UI, notifications and the board (H3)
@@ -323,6 +328,188 @@ export class Stages {
     this.c.emit(key, { agent: 'conductor', stage: run.stage ?? 'engine', kind: 'error', text: `Needs human: ${reason}` });
     await this.c.effects.flush(key);
     this.c.notify(`${key} needs you`, truncate(reason, 160));
+  }
+
+  /**
+   * Complete auto: an agent-quality stop (switch class) first tries R-switch; anything else, or a switch with no candidate, waits on the ladder.
+   * The hourly-cap gate blocks a switch too (the stop waits behind the gate with its own code).
+   */
+  private async toLadder(key: string, reasonRaw: string, origin: NextStep, code: RecoveryCode, hourlyCap: boolean): Promise<void> {
+    if (!hourlyCap && Rec.classOf(code) === 'switch' && (await this.trySwitch(key, origin, code))) return;
+    return this.enterRecovery(key, reasonRaw, origin, code, undefined, hourlyCap ? 'resolver_cap' : undefined);
+  }
+
+  /**
+   * The route states a run's stage uses for `role`: the R-switch states (avoided tools out, nothing below the highest tier already tried) when
+   * a route over them exists, else the plain states. Banned tools are excluded by `route()` itself (every write-capable role).
+   */
+  private statesFor(run: Run, role: Role): States {
+    const plain = this.c.routeStates(role);
+    const sw = Rec.switchStates(plain, run.recovery?.avoid, role);
+    if (!sw) return plain;
+    const rt = route({ role, complexity: run.complexity, roles: this.c.cfg().roles, states: sw, now: this.c.clock.now(), label: providerLabel, rule: this.c.limitRule(), banned: this.c.bannedFor(run.repo) });
+    return rt.ok || rt.kind === 'paused' ? sw : plain;
+  }
+
+  /**
+   * R-switch (N6 / B2): move this stage off the tool that just failed, to a candidate `route()` returns for the role over the switch states
+   * (build-verified, eligible, same isolation tier or higher, never banned). Builds switch only at an attempt boundary, never while a
+   * hook-rejected build folder is being reused, and only after a backup of that folder; the next attempt then runs the full `runBuild` path.
+   * Returns false (⇒ the ladder's wait) when there is no such candidate. Engine facts only: the tool is the one the run recorded.
+   */
+  private async trySwitch(key: string, origin: NextStep, code: RecoveryCode): Promise<boolean> {
+    const run = this.run(key);
+    if (!Rec.resumable(origin) || (run.status !== 'running' && run.status !== 'queued')) return false;
+    const role = Rec.roleOf(run, origin);
+    const failed = run.account?.provider;
+    if (!role || !failed) return false;
+    if (origin === 'build' && run.commitNote) return false; // C11: never switch while a build folder is reused
+    const plain = this.c.routeStates(role);
+    const tier = plain[failed]?.tier;
+    if (!tier) return false;
+    const entry: Rec.AvoidEntry = { role, id: failed, tier };
+    const sw = Rec.switchStates(plain, [...(run.recovery?.avoid ?? []), entry], role)!;
+    const rt = route({ role, complexity: run.complexity, roles: this.c.cfg().roles, states: sw, now: this.c.clock.now(), label: providerLabel, rule: this.c.limitRule(), banned: this.c.bannedFor(run.repo) });
+    if (!rt.ok) return false;
+    const to = rt.candidates[0]!.id;
+    if (origin === 'build') {
+      // a backup of the attempt first (fail closed: no backup ⇒ no switch)
+      const repo = this.repo(run);
+      const wt = this.buildPath(run, repo, 'build');
+      if (existsSync(wt)) {
+        try {
+          await W.backupRefs(wt, run.key, run.rev);
+        } catch (e) {
+          log.warn(`${key}: no switch, the attempt could not be backed up: ${errMsg(e)}`);
+          return false;
+        }
+      }
+    }
+    const now = this.c.clock.now();
+    const text = `R-switch: ${providerLabel(failed)} could not finish this step (${code}); ${providerLabel(to)} takes it over.`;
+    const secrets = this.c.secretsFor(run);
+    this.patch(key, (r) => {
+      r.recovery = Rec.stepped(r.recovery, { code, origin, now, text, avoid: entry, redact: (t) => redact(t, secrets) });
+      r.next = origin;
+      r.buildFails = 0;
+      r.history.push({ ts: now, text });
+    });
+    this.note(key, origin as StageName, text);
+    return true;
+  }
+
+  /**
+   * D5 (user decision, Reviewer R1–R3, Security R3): a typed tamper from the envelope. Every tamper counts toward the per-repo, per-TOOL ban
+   * (engine-owned state). The attempt is discarded: its folder is backed up and moved aside, never deleted and never a builder folder again.
+   * Per settings: the card parks as before. Complete auto: the git settings must be confirmed restored, else the card waits with no agent;
+   * then the build starts again in a NEW folder, on another build-eligible tool when one exists (avoid), or on the same tool once more (it is
+   * not banned yet). A second tamper bans the tool in that repository; with no tool left the build route is empty and the card waits.
+   */
+  async onTamper(key: string, o: { provider: ProviderId; code: TamperCode; reason: string; metaRestored?: boolean; metaBefore?: MetaFingerprint; buildWt: string }): Promise<void> {
+    const run0 = this.run(key);
+    const repo = this.repo(run0);
+    const label = providerLabel(o.provider);
+    // 1. count it. A failed write never loses it: the store keeps it in memory, bans the tool in memory, and writes it later (Security A2-2)
+    let counted: { tampers: number; banned: boolean; newlyBanned: boolean; persisted: boolean };
+    try {
+      counted = this.c.recordTamper(run0.repo, o.provider, o.code);
+    } catch (e) {
+      log.error(`${key}: the tamper could not be recorded: ${errMsg(e)}`);
+      counted = { tampers: 0, banned: true, newlyBanned: false, persisted: false };
+    }
+    // 2. not confirmed restored: the whole repository is held (no agent job, no push) until its git settings match the pre-run fingerprint
+    //    again. The restore is never re-run automatically (Security A2-1; Lead ruling).
+    const unconfirmed = o.metaRestored !== true;
+    if (unconfirmed && o.metaBefore) this.c.quarantineRepo(run0.repo, { key, provider: o.provider, code: o.code, fingerprint: o.metaBefore });
+    // 3. discard the attempt: back up, then move the folder aside. Never deleted. A folder that cannot be moved stays where it is, is never a
+    //    builder folder again, and the next attempt uses a new build-<n> folder. Only a failed backup blocks, and only as a wait.
+    const present = existsSync(o.buildWt);
+    let backedUp = true;
+    if (present) {
+      try {
+        await W.backupRefs(o.buildWt, run0.key, run0.rev);
+      } catch (e) {
+        backedUp = false;
+        log.warn(`${key}: backup of the tampered attempt failed: ${errMsg(e)} (the folder is kept as it is)`);
+      }
+    }
+    let aside: string | null = null;
+    if (present && backedUp) {
+      try {
+        aside = await W.moveDetachedAside(repo.path, o.buildWt);
+      } catch (e) {
+        log.warn(`${key}: could not move the tampered folder aside: ${errMsg(e)} (it is kept where it is; the next attempt uses a new folder)`);
+      }
+    }
+    const keep = present && !aside;
+    const now = this.c.clock.now();
+    const banLine = counted.banned ? `${label} is now banned from writing code in ${run0.repo}; only a person can lift that.` : `Tamper ${counted.tampers} of ${BAN_AFTER} for ${label} in ${run0.repo}.`;
+    const text = `Tamper (${o.code}) by ${label}: this attempt was discarded${aside ? ' and its folder kept aside' : keep ? ' and its folder kept where it is' : ''}. ${banLine}${unconfirmed ? ` The git settings could not be confirmed restored, so ${run0.repo} is quarantined: no agent runs and nothing is pushed there until they match their earlier state.` : ''}`;
+    this.patch(key, (r) => {
+      r.history.push({ ts: now, text });
+      if (keep) r.keptBuildFolders = [...new Set([...(r.keptBuildFolders ?? []), o.buildWt])].slice(-50);
+      if (!backedUp) r.tamperBackupPending = o.buildWt;
+    });
+    this.note(key, 'build', text);
+    if (!effectiveRecovery(this.c.cfg())) {
+      // Per settings parks as before; the text names the ban and how to lift it (Reviewer A2-3)
+      const lift = counted.banned ? `\n\n${label} is now banned from writing code in the repository "${run0.repo}" after tampering twice. Only a person can lift it: POST /api/tool-bans/lift with {"repo": "${run0.repo}", "provider": "${o.provider}"} (see docs/API.md).` : '';
+      const quarantined = unconfirmed ? `\n\nConductor could not confirm the git settings and hooks are back as before, so "${run0.repo}" is quarantined: no agent runs and nothing is pushed there until they match their earlier state.` : '';
+      return this.toNeedsHuman(key, `${o.reason}${lift}${quarantined}`, 'build');
+    }
+    const run = this.run(key);
+    if (run.status !== 'running' && run.status !== 'queued') return; // stopped meanwhile (a person aborted it): the ban is recorded, nothing restarts
+    const tier = this.c.routeStates('implementation')[o.provider]?.tier ?? 'unverified';
+    const secrets = this.c.secretsFor(run);
+    this.patch(key, (r) => {
+      r.recovery = Rec.stepped(r.recovery, { code: 'tamper', origin: 'build', now, text, avoid: { role: 'build', id: o.provider, tier }, redact: (t) => redact(t, secrets) });
+      r.next = 'build';
+      r.buildFails = 0;
+    });
+    // the D5 path continues at once only when everything is settled; otherwise the card waits on cheap checks (no agent) — `tamperCleared`
+    if (this.c.repoQuarantined(run0.repo) || !counted.persisted || !backedUp) return this.enterRecovery(key, o.reason, 'build', 'tamper');
+  }
+
+  /**
+   * The cheap check of a `tamper` wait (no agent): a pending ban record is written, a failed backup is tried again (then the folder is moved
+   * aside, or kept), and the repository is no longer quarantined (Engine.quarantineTick compares fingerprints; it never re-runs a restore).
+   */
+  async tamperCleared(key: string): Promise<boolean> {
+    if (!this.c.flushBans()) return false;
+    const run = this.run(key);
+    const pending = run.tamperBackupPending;
+    if (pending) {
+      if (existsSync(pending)) {
+        try {
+          await W.backupRefs(pending, run.key, run.rev);
+        } catch {
+          return false;
+        }
+        let moved = false;
+        try {
+          await W.moveDetachedAside(this.repo(run).path, pending);
+          moved = true;
+        } catch {
+          /* kept where it is (already listed in keptBuildFolders) */
+        }
+        this.patch(key, (r) => {
+          r.tamperBackupPending = undefined;
+          r.history.push({ ts: this.c.clock.now(), text: `The tampered attempt is backed up now${moved ? ' and its folder kept aside' : ''}.` });
+        });
+      } else this.patch(key, (r) => void (r.tamperBackupPending = undefined));
+    }
+    return !this.c.repoQuarantined(run.repo);
+  }
+
+  /**
+   * The build folder for `slot`: the usual `<key>--<slot>`, unless a tampered folder had to be kept there; then the first `<slot>-<n>` that is
+   * not kept (a NEW folder; a kept one is never a builder folder again).
+   */
+  buildPath(run: Run, repo: RepoConfig, slot: string): string {
+    const kept = new Set(run.keptBuildFolders ?? []);
+    let p = W.detachedBuildPath(repo, run.key, slot, this.c.cfg().worktreeRoot);
+    for (let n = 2; kept.has(p) && n < 1000; n++) p = W.detachedBuildPath(repo, run.key, `${slot}-${n}`, this.c.cfg().worktreeRoot);
+    return p;
   }
 
   /**
@@ -543,7 +730,7 @@ export class Stages {
     const until = known ? limit.resetsAt! : now + backoffMin * 60_000;
     this.c.providerPause(ref, until, limit.message);
     const cfg = this.c.cfg();
-    const rt = role ? route({ role, complexity: before.complexity, roles: cfg.roles, states: this.c.routeStates(role), now, label: providerLabel, rule: this.c.limitRule() }) : null;
+    const rt = role ? route({ role, complexity: before.complexity, roles: cfg.roles, states: this.statesFor(before, role), now, label: providerLabel, rule: this.c.limitRule(), banned: this.c.bannedFor(before.repo) }) : null;
     const next = rt?.ok ? rt.candidates[0]! : null;
     if (next && next.crossOnLimit) {
       // restart at once on the next account / chain tool the rule allows (the attempt was refunded by the caller)
@@ -762,7 +949,7 @@ export class Stages {
       const res = await this.c.agents.readOnly({
         role,
         complexity: run.complexity,
-        states: this.c.routeStates(role),
+        states: this.statesFor(run, role),
         rule: this.c.limitRule(),
         onCandidate: (ref) => this.c.noteCandidate(key, ref),
         onLimit: (info) => this.recordLimitPause(info),
@@ -796,7 +983,7 @@ export class Stages {
           this.note(key, stage, `Reply failed validation (${errs[0]}) — asking once more.`);
           continue;
         }
-        return stop({ type: 'human', reason: `The ${res.agent} reply kept failing validation: ${errs[0]}`, origin: run.next });
+        return stop({ type: 'human', reason: `The ${res.agent} reply kept failing validation: ${errs[0]}`, origin: run.next, ladder: 'agent_reply' });
       }
       switch (res.errorKind) {
         case 'limit':
@@ -817,21 +1004,21 @@ export class Stages {
             this.note(key, stage, 'Hit the turn cap — retrying once with a higher cap.');
             continue;
           }
-          return stop({ type: 'human', reason: 'The agent ran out of turns twice. The task may be too large — consider splitting the card.', origin: run.next });
+          return stop({ type: 'human', reason: 'The agent ran out of turns twice. The task may be too large — consider splitting the card.', origin: run.next, ladder: 'agent_reply' });
         case 'parse':
           if (!retried) {
             retried = true;
             corrective = '\n\n## Your previous reply was rejected\nNo JSON object could be found. Reply with ONLY the fenced ```json block.';
             continue;
           }
-          return stop({ type: 'human', reason: res.error ?? 'could not parse the agent reply', origin: run.next });
+          return stop({ type: 'human', reason: res.error ?? 'could not parse the agent reply', origin: run.next, ladder: 'agent_reply' });
         default: // timeouts and generic agent errors: one more attempt, then a human
           if (!retried) {
             retried = true;
             this.note(key, stage, `${res.agent} failed (${truncate(res.error ?? '', 160)}) — retrying once.`);
             continue;
           }
-          return stop({ type: 'human', reason: `${res.agent} failed twice: ${truncate(res.error ?? 'unknown error', 300)}`, origin: run.next });
+          return stop({ type: 'human', reason: `${res.agent} failed twice: ${truncate(res.error ?? 'unknown error', 300)}`, origin: run.next, ladder: 'agent_failed' });
       }
     }
     return stop({ type: 'human', reason: 'The agent could not produce a valid reply.', origin: this.run(key).next });
@@ -1274,7 +1461,7 @@ export class Stages {
     // branch scans) is the envelope's job; the stage only records facts and routes the outcome.
     await this.c.freshHealth();
     const role = isFix ? 'debugging' : 'implementation';
-    const rt = route({ role, complexity: run.complexity, roles: cfg.roles, states: this.c.routeStates(role), now: this.c.clock.now(), label: providerLabel, rule: this.c.limitRule() });
+    const rt = route({ role, complexity: run.complexity, roles: cfg.roles, states: this.statesFor(run, role), now: this.c.clock.now(), label: providerLabel, rule: this.c.limitRule(), banned: this.c.bannedFor(run.repo) });
     if (!rt.ok) {
       // nothing may build this card: either every eligible account is at a limit (wait, v1 semantics) or none is eligible (zero spawns, a human decides)
       this.patch(key, (r) => void (r.agentRuns = Math.max(0, r.agentRuns - 1)));
@@ -1297,7 +1484,7 @@ export class Stages {
     const release = await this.c.buildSlot(this.c.signal(key));
     if (!release) return;
     const tip = (await gitOk(run.worktree, ['rev-parse', 'HEAD'])).trim();
-    const buildWt = W.detachedBuildPath(repo, run.key, 'build', cfg.worktreeRoot);
+    const buildWt = this.buildPath(run, repo, 'build');
     // A commit hook rejects the commit and leaves the files uncommitted. The next attempt continues in that same directory.
     const reuse = !!run.commitNote && existsSync(buildWt);
     try {
@@ -1337,11 +1524,14 @@ export class Stages {
     });
     switch (out.kind) {
       case 'held': {
+        // `return await`: the finally below removes the build folder, so the backup and move-aside must finish first
+        if (isTamper(out.code)) return await this.onTamper(key, { provider: cand.id, code: out.code, reason: out.reason, metaRestored: out.metaRestored, metaBefore: out.metaBefore, buildWt });
+        if (out.code === 'isolation_pre') return this.toNeedsHuman(key, out.reason, 'build', undefined, undefined, 'isolation_pre');
         if (this.scheduleFixtureRewrite(key, out.reason)) return;
         return this.toNeedsHuman(key, out.reason, 'build');
       }
       case 'failed':
-        return this.handleBuildFailure(key, out.res, out.provider, cand.account, role);
+        return await this.handleBuildFailure(key, out.res, out.provider, cand.account, role); // awaited: an R-switch backs up the folder first
       case 'hook':
         // hook failure = feedback, never a hang
         this.patch(key, (r) => {
@@ -1388,9 +1578,9 @@ export class Stages {
             this.note(key, 'build', 'The builder changed nothing. Complete auto is running it once more with a clarifying note.');
             return;
           }
-          return this.toNeedsHuman(key, 'The builder finished without changing any files. The task may need to be clarified.', 'build');
+          return await this.toNeedsHuman(key, 'The builder finished without changing any files. The task may need to be clarified.', 'build', undefined, undefined, 'empty_build');
         }
-        return this.toNeedsHuman(key, 'The builder made no changes in response to the reported problems.', 'build');
+        return await this.toNeedsHuman(key, 'The builder made no changes in response to the reported problems.', 'build', undefined, undefined, 'empty_build');
       }
       case 'committed':
         if (run.fastPath) {
@@ -1413,7 +1603,8 @@ export class Stages {
     } finally {
       const after = this.run(key);
       const keep = !!after.commitNote && after.next === 'build' && after.status !== 'needs_human' && !Rec.waiting(after); // a ladder wait drops the folder like a park
-      if (!keep) await W.removeDetachedBuild(repo.path, buildWt).catch(() => undefined);
+      // a tampered folder that had to be kept (D5) is never removed
+      if (!keep && !(after.keptBuildFolders ?? []).includes(buildWt)) await W.removeDetachedBuild(repo.path, buildWt).catch(() => undefined);
       release();
     }
   }
@@ -1459,7 +1650,8 @@ export class Stages {
           this.note(key, 'build', `${label} failed (${truncate(res.error ?? '', 160)}) — retrying once.`);
           return; // run.next stays 'build'; the job loop calls build again
         }
-        return this.toNeedsHuman(key, `${label} failed twice: ${truncate(res.error ?? 'unknown error', 300)}`, 'build');
+        // an isolation check that failed before the tool started is a wait, never a tamper and never a ban (Reviewer R3)
+        return this.toNeedsHuman(key, `${label} failed twice: ${truncate(res.error ?? 'unknown error', 300)}`, 'build', undefined, undefined, res.errorKind === 'isolation' ? 'isolation_pre' : 'agent_failed');
       }
     }
   }
@@ -1560,7 +1752,7 @@ export class Stages {
     } else {
       unverifiedWhy = 'No automated quality gates (tests/lint/typecheck) were detected for this repository — the result rests on the AI review alone.';
       if (cfg.pipeline.noGates === 'block') {
-        return this.toNeedsHuman(key, `${unverifiedWhy} Add gate commands for this repo (config) or set noGates to "warn".`, 'verify');
+        return this.toNeedsHuman(key, `${unverifiedWhy} Add gate commands for this repo (config) or set noGates to "warn".`, 'verify', undefined, undefined, 'no_gates');
       }
     }
     this.c.store.writeArtifact(key, `gates-${run.loop}.json`, { run: current, comparison });
@@ -1583,7 +1775,7 @@ export class Stages {
         this.note(key, 'verify', 'There was nothing to verify. Complete auto is running the build once more.');
         return;
       }
-      return this.toNeedsHuman(key, 'There is nothing to verify: the branch has no changes compared with its base. The build may not have run — move the card back to To do to try again.', 'build');
+      return this.toNeedsHuman(key, 'There is nothing to verify: the branch has no changes compared with its base. The build may not have run — move the card back to To do to try again.', 'build', undefined, undefined, 'empty_build');
     }
     this.c.store.writeArtifact(key, 'diffstat.txt', diff.stat);
     try {
@@ -1681,6 +1873,8 @@ export class Stages {
         `The verifier did not pass this change, but found nothing the builder can fix: ${truncate(verdict.summary, 300)}`,
         'verify',
         `The independent verifier could not give a clean pass, and it did not report a concrete problem for the builder to fix, so I am not looping.\n\n${detail}\n\nIf you are happy with the branch as it is, you can merge it; to have me verify again, move the card back to **To do**.`,
+        undefined,
+        'verify_nothing',
       );
     }
 
