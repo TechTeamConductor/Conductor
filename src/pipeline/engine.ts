@@ -16,7 +16,8 @@ import { notify as defaultNotify } from '../notify.ts';
 import * as W from '../git/worktree.ts';
 import { spawnSync } from 'node:child_process';
 import { ship } from '../git/ship.ts';
-import type { EnvEntry, FixtureEdits } from '../git/ship.ts';
+import type { EnvEntry, FixtureEdits, HoldKind } from '../git/ship.ts';
+import { SHIP_SCAN_CAUSE } from './resolver-limits.ts';
 import { git } from '../git/exec.ts';
 import { diffGitMeta, revertGitMeta, snapshotGitMeta } from '../git/meta.ts';
 import { loadEnvEntries } from '../git/envvalues.ts';
@@ -894,10 +895,14 @@ export class Engine {
         }
       }
     }
+    // no push starvation: a repository with a card Ship may push now (the kickShip rule) starts no new agent job until Ship has run there.
+    // A held card in its retry wait does not count, so a hold that never clears cannot stop the builds.
+    const shipWaits = this.shipDueRepos();
     for (const r of this.d.store.list().sort((a, b) => a.createdAt - b.createdAt)) {
       if (this.jobs.size >= cfg.pipeline.maxParallel) break;
       if (this.jobs.has(r.key)) continue;
       if (this.shipping.has(r.repo)) continue; // Ship is between its last check and the push in this repository
+      if (shipWaits.has(r.repo)) continue;
       const limitPaused = Engine.limitPaused(r);
       // offline pauses keep their own timer; a LIMIT pause is re-routed on every tick regardless of pausedUntil (a reset, an added or signed-in
       // account, a reorder or a rule change resumes it at once — §2.3 auto-resume)
@@ -1210,12 +1215,9 @@ export class Engine {
   /** Start the single Ship worker if a finished card is waiting to be pushed. Level-triggered: cheap when nothing is due. */
   private kickShip(): void {
     if (this.shipWorker || this.globalPaused || !this.shipEffective()) return;
-    const now = this.clock.now();
     const busy = this.busyRepos();
-    const pushing = new Set(this.d.getConfig().repos.filter((r) => pushRemoteOf(r) !== null).map((r) => r.name)); // a repository set to never push is never tried
-    const due = this.d.store
-      .list()
-      .filter((r) => pushing.has(r.repo) && r.status === 'ready' && !r.pushedAt && !r.answered && !!r.commitSha && !this.jobs.has(r.key) && !busy.has(r.repo) && (!r.shipHold || now - r.shipHold.at >= SHIP_RETRY_MS))
+    const due = this.shipDueRuns()
+      .filter((r) => !this.jobs.has(r.key) && !busy.has(r.repo))
       .sort((a, b) => a.createdAt - b.createdAt)
       .map((r) => r.key);
     if (!due.length) return;
@@ -1225,6 +1227,8 @@ export class Engine {
           await this.shipOne(key);
         } catch (e) {
           log.warn(`${key}: ship failed: ${errMsg(e)}`);
+          // a fixed-reason hold of kind `other`: the retry wait applies, so an error that repeats cannot keep the job-start gate shut
+          await this.shipHolds(key, 'Ship stopped on an unexpected error, so nothing was pushed. Conductor tries again in a few minutes; Retry tries now.', 'other').catch(() => undefined);
         }
       }
     })().finally(() => {
@@ -1232,6 +1236,22 @@ export class Engine {
       this.changed();
       this.tickSoon();
     });
+  }
+
+  /**
+   * Cards Ship may push now: pushing is in effect, the repository has a push remote, the card is Ready, not pushed, not an answer, has a commit,
+   * and has no hold or its retry wait is over. (kickShip also skips a card or repository with a job running.)
+   */
+  private shipDueRuns(): Run[] {
+    if (!this.shipEffective()) return [];
+    const now = this.clock.now();
+    const pushing = new Set(this.d.getConfig().repos.filter((r) => pushRemoteOf(r) !== null).map((r) => r.name)); // a repository set to never push is never tried
+    return this.d.store.list().filter((r) => pushing.has(r.repo) && r.status === 'ready' && !r.pushedAt && !r.answered && !!r.commitSha && (!r.shipHold || now - r.shipHold.at >= SHIP_RETRY_MS));
+  }
+
+  /** Repositories where a card waits for Ship right now (the job-start gate in `schedule`). */
+  private shipDueRepos(): Set<string> {
+    return new Set(this.shipDueRuns().map((r) => r.repo));
   }
 
   /** Repositories with an agent job running (an unknown job key counts as every repository). A builder shares .git/config and .git/hooks with Ship. */
@@ -1246,18 +1266,44 @@ export class Engine {
   }
 
   /** Record that Ship is holding a finished card. The card stays Ready (never failed); one board comment per distinct reason. */
-  private async shipHolds(key: string, reasonRaw: string): Promise<void> {
+  private async shipHolds(key: string, reasonRaw: string, kind: HoldKind = 'other'): Promise<void> {
     const run = this.d.store.get(key);
     if (!run) return;
     const secrets = this.secretsFor(run);
     const reason = truncate(redact(reasonRaw, secrets), 600);
     this.d.store.update(key, (r) => {
-      r.shipHold = { reason, at: this.clock.now() };
+      r.shipHold = { reason, at: this.clock.now(), kind: kind === 'scan_findings' ? 'scan_findings' : 'other' };
       r.history.push({ ts: this.clock.now(), text: `Not pushed yet: ${truncate(reason, 200)}` });
       Effects.enqueue(r, `ship-hold:${sha1(reason)}`, { kind: 'comment', payload: { body: `🤖 **Not pushed yet** — ${reason}\n\nThe card stays done and nothing was pushed. Conductor tries again in a few minutes; **Retry** tries now.` } }, secrets);
     });
     this.emit(key, { agent: 'conductor', stage: 'engine', kind: 'note', text: `Ship is holding the push: ${reason}` });
     await this.effects.flush(key).catch(() => undefined);
+  }
+
+  /**
+   * The resolver host for a Ship hold: ONLY a hold whose code-set kind is `scan_findings` (the resolver re-checks it, an allow-list). It runs
+   * as a registered engine job for that card, so `busyRepos()` holds its repository: no Ship push there and no Ship `beforePush` pass while it
+   * runs. The card stays Ready; the stop choke point never parks a Ship-origin stop. Called after the Ship call has returned (outside its window).
+   */
+  private startShipResolve(key: string): void {
+    const run = this.d.store.get(key);
+    if (!run || this.jobs.has(key) || run.status !== 'ready' || run.shipHold?.kind !== 'scan_findings') return;
+    const reason = run.shipHold.reason;
+    const ac = new AbortController();
+    let go!: () => void;
+    const gate = new Promise<void>((r) => (go = r));
+    const promise = gate
+      .then(() => this.stages.toNeedsHuman(key, reason, 'ship', undefined, SHIP_SCAN_CAUSE))
+      .catch((e) => log.warn(`${key}: push-hold resolver failed: ${errMsg(e)}`))
+      .finally(() => {
+        this.jobs.delete(key);
+        this.jobAccount.delete(key);
+        this.changed();
+        this.tickSoon();
+      });
+    this.jobs.set(key, { ac, promise }); // registered BEFORE it starts
+    this.changed();
+    go();
   }
 
   /**
@@ -1270,8 +1316,11 @@ export class Engine {
     let run = this.d.store.get(key);
     if (!run || (manual ? run.status !== 'ready' && run.status !== 'finished' : run.status !== 'ready') || run.pushedAt || run.answered || !run.commitSha || (!manual && !this.shipEffective())) return null;
     const cfg = this.d.getConfig();
-    const hold = async (reason: string): Promise<string> => {
-      if (!manual) await this.shipHolds(key, reason);
+    const hold = async (reason: string, kind: HoldKind = 'other'): Promise<string> => {
+      if (!manual) {
+        await this.shipHolds(key, reason, kind);
+        if (kind === 'scan_findings') this.startShipResolve(key);
+      }
       return reason;
     };
     const repo = cfg.repos.find((r) => r.name === run!.repo);
@@ -1396,7 +1445,7 @@ export class Engine {
         this.tickSoon();
         return null;
       }
-      return hold(out.hold.reason);
+      return hold(out.hold.reason, out.hold.kind);
     }
 
     const pushedSha = out.prepared.sha;

@@ -28,3 +28,15 @@ export const RESTART_GUARD = 5;
  * Named by call sites (or recognised by `classifyCause`), never taken from model output.
  */
 export const NON_RESOLVABLE_CAUSES: readonly string[] = Object.freeze(['parked', 'human_hold', 'engine_pause', 'restart_guard', 'no_repo', 'integrity', 'resolver_crash']);
+
+/** The cause a Ship hold carries to the resolver (set by the engine for a `scan_findings` hold only, never recognised from text). */
+export const SHIP_SCAN_CAUSE = 'ship_scan';
+
+/**
+ * Per-cause action allow-lists, enforced in `validateAction` (code, not prompt wording). A cause listed here may use ONLY these actions;
+ * `give_up` is always allowed. Causes not listed keep the full closed list.
+ */
+export const CAUSE_ACTIONS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  run_limit: Object.freeze(['extend_budget', 'give_up']),
+  [SHIP_SCAN_CAUSE]: Object.freeze(['exclude_from_push', 'retry_stage', 'give_up']),
+});

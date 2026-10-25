@@ -206,20 +206,39 @@ test('C2: Per settings parks immediately and reverts nothing', async () => {
   }
 });
 
-test('C2: a protected file the plan itself lists is never reverted automatically', async () => {
-  const h = await harness('complete-auto');
-  try {
-    h.scenario({
-      claude: { '*': { plan: [{ json: { filesToChange: [{ path: WF, action: 'create', change: 'ci', reason: 'AC1' }] } }] } },
-      cursor: { '*': { build: [{ files: { [WF]: 'name: ci\n' } }] } },
-    });
-    const key = h.issue('Add CI as asked');
-    await h.settle();
-    const r = h.run(key);
-    assert.equal(r.status, 'needs_human');
-    assert.equal(r.scopeRevertsUsed, undefined);
-  } finally {
-    await h.cleanup();
+test('C2 (Rev 2): a protected file the plan itself lists is undone in Complete auto (it is not notes-exempt) and the build continues; Per settings holds', async () => {
+  for (const mode of ['complete-auto', 'per-settings'] as const) {
+    const h = await harness(mode);
+    try {
+      h.scenario({
+        claude: { '*': { plan: [{ json: { filesToChange: [{ path: WF, action: 'create', change: 'ci', reason: 'AC1' }, { path: 'feature-eng-1.mjs', action: 'create', change: 'x', reason: 'AC1' }] } }] } },
+        cursor: { '*': { build: [scopeBuild()] } },
+      });
+      const key = h.issue('Add CI as asked');
+      await h.settle();
+      if (mode === 'per-settings') {
+        assert.equal(h.run(key).status, 'awaiting_approval', 'Per settings holds a plan that touches protected files');
+        h.engine.approve(key, 'human', h.run(key).rev, true, true); // bulk: no protected-file exemption
+        await h.settle();
+      }
+      const r = h.run(key);
+      if (mode === 'complete-auto') {
+        assert.equal(r.status, 'ready', r.needsHuman?.reason);
+        assert.equal(r.scopeRevertsUsed, 1);
+        assert.equal(existsSync(`${r.worktree}/${WF}`), false, 'the listed workflow file is undone');
+        assert.equal(existsSync(`${r.worktree}/feature-eng-1.mjs`), true);
+        // code review R1: the heal's comment says the plan listed it, never "did not list"
+        const line = r.history.map((l) => l.text).find((t) => t.startsWith('Complete auto reverted'));
+        assert.match(line ?? '', /reverted protected files even though the plan listed them \(\.github\/workflows\/x\.yml\)/);
+        assert.doesNotMatch(line ?? '', /did not list/);
+      } else {
+        assert.equal(r.status, 'needs_human');
+        assert.equal(r.scopeRevertsUsed, undefined);
+        assert.match(r.needsHuman?.reason ?? '', /protected files even though the plan listed them: \.github\/workflows\/x\.yml/);
+      }
+    } finally {
+      await h.cleanup();
+    }
   }
 });
 

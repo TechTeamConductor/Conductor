@@ -198,7 +198,7 @@ test('a person-parked run is never touched by the resolver', async () => {
   }
 });
 
-test('crash recovery: a run found with the resolver marker is treated as stuck; the marker is cleared and the resolver does not run again', async () => {
+test('crash recovery: a run found with the resolver marker a SECOND time is treated as stuck; the marker is cleared and the resolver does not run again', async () => {
   const h = await harness();
   try {
     h.scenario({ claude: { '*': { resolver: [reply({ action: 'retry_stage', origin: 'build' })] } } });
@@ -208,6 +208,7 @@ test('crash recovery: a run found with the resolver marker is treated as stuck; 
       r.status = 'running';
       r.next = 'build';
       r.resolverUsed = 1;
+      r.resolverCrashRequeues = 1; // the one re-queue after a crash was already used (Rev 2 item 8)
       r.resolverActive = { at: Date.now(), round: 1, origin: 'build', cause: 'other' };
     });
     h.engine.recover();

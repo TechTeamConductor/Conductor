@@ -53,8 +53,11 @@ export interface ResolverHost {
   scanEntries(run: Run): ScanEnvEntry[];
   repoPath(run: Run): string | null;
   readArtifact<T>(key: string, name: string, fallback: T): T;
-  /** The read-only structured call (`callReadOnly`, counted in `agentRuns`). `handled` = the host already applied a pause/offline hold or the job was aborted. */
-  call(key: string, prompt: string): Promise<ResolverCall>;
+  /**
+   * The read-only structured call (`callReadOnly`, counted in `agentRuns`). `handled` = the host already applied a pause/offline hold or the job was aborted.
+   * `atRunLimit`: an explicit `run_limit` stop whose one runs extension is unused; the call is bounded by RESOLVER_MAX_AGENT_RUNS instead of the card cap.
+   */
+  call(key: string, prompt: string, o?: { atRunLimit?: boolean }): Promise<ResolverCall>;
   enginePaused(): boolean;
   /** Resolver model calls across all cards in the last hour. */
   hourly: { count(now: number): number; record(now: number): void };
@@ -70,7 +73,7 @@ export interface ResolverHost {
 export type ResolverOutcome =
   | { kind: 'skipped' }
   | { kind: 'handled' }
-  | { kind: 'applied'; action: ResolverAction['action'] }
+  | { kind: 'applied'; action: ResolverAction['action']; /** exclude_from_push: the paths left out (validated, from the run's own diff). */ paths?: string[] }
   | { kind: 'declined'; analysis: string };
 
 // ───────────────────────────── causes and the ONE round rule ─────────────────────────────
@@ -85,6 +88,7 @@ export function classifyCause(reasonRaw: string): string {
   if (/could not tell which repository|still no repository|no repository/.test(r)) return 'no_repo';
   if (/description changed|no longer exists on the board|card for this run/.test(r)) return 'integrity';
   if (/tampered|will not discard|is not registered|cannot be verified|foreign/.test(r)) return 'human_hold';
+  if (largeFileOnly(reasonRaw)) return 'large_file';
   if (/secret|credential-shaped|refused to commit/.test(r)) return 'secret_scan';
   if (/did not list|out of scope|protected file/.test(r)) return 'scope';
   if (/loop limit/.test(r)) return 'loop_limit';
@@ -94,9 +98,20 @@ export function classifyCause(reasonRaw: string): string {
   if (/verifier did not pass|found nothing the builder can fix/.test(r)) return 'verify_fail';
   if (/not every task|task graph/.test(r)) return 'graph_failed';
   if (/plan artifact|plan is missing|plan review/.test(r)) return 'plan_problem';
-  if (/sign in|signed in|not signed|login|could not start|isolation|auth/.test(r)) return 'agent_start';
+  if (/sign in|signed in|signed-in|not signed|login|could not start|isolation|auth/.test(r)) return 'agent_start';
   if (/gate|baseline/.test(r)) return 'gate';
   return 'other';
+}
+
+/**
+ * The commit guard's own fixed wording for a large-file refusal (worktree.ts: `file too large: <path> (<size> > <max>)`), and nothing else:
+ * EVERY guard line must be that line, so a secret refusal whose path contains "too large" stays `secret_scan`. Label only: grants nothing.
+ */
+function largeFileOnly(reasonRaw: string): boolean {
+  const m = /^Conductor refused to commit: ([\s\S]*)\. Nothing was committed\.$/.exec(reasonRaw);
+  if (!m) return false;
+  const lines = m[1]!.split('\n');
+  return lines.length > 0 && lines.every((l) => /^file too large: .+ \([0-9]+\.[0-9] (KB|MB) > [0-9]+\.[0-9] (KB|MB)\)$/.test(l));
 }
 
 /**
@@ -111,18 +126,36 @@ export function roundLimit(run: Pick<Run, 'resolverUsed' | 'resolverRounds' | 'r
   return null;
 }
 
-/** Why the resolver must NOT run now, or null. Cheap and synchronous: nothing has been written yet. */
-export function admission(host: ResolverHost, run: Run, cause: string, origin: NextStep): string | null {
+/**
+ * A Ship hold may reach the resolver ONLY as: origin `ship`, the ship cause, a Ready card that is not pushed, and a hold whose code-set kind
+ * is `scan_findings` (an allow-list: every other kind, and an absent or unknown one, is refused). Null = admissible.
+ */
+function shipAdmission(run: Run, cause: string, origin: NextStep): string | null {
+  if (origin !== 'ship' || cause !== L.SHIP_SCAN_CAUSE) return 'a push hold reaches the resolver only from Ship, with its own cause';
+  if (run.status !== 'ready' || run.pushedAt) return `the card is ${run.status}`;
+  if (run.shipHold?.kind !== 'scan_findings') return 'only a push hold where the scan ran and named files may be worked on';
+  return null;
+}
+
+/**
+ * Why the resolver must NOT run now, or null. Cheap and synchronous: nothing has been written yet. `runLimitBypass`: the call site named the
+ * cause `run_limit` explicitly (never recognised from text); then, while the one runs extension is unused, the card cap does not refuse.
+ */
+export function admission(host: ResolverHost, run: Run, cause: string, origin: NextStep, o: { runLimitBypass?: boolean } = {}): string | null {
   const now = host.now();
   if (!effectiveResolve(host.cfg(), run)) return 'not in Complete auto, or the card budget is spent';
-  if (run.status !== 'running' && run.status !== 'queued') return `the card is ${run.status}`; // a parked (person-held) card is never touched
+  if (origin === 'ship' || cause === L.SHIP_SCAN_CAUSE) {
+    const why = shipAdmission(run, cause, origin);
+    if (why) return why;
+  } else if (run.status !== 'running' && run.status !== 'queued') return `the card is ${run.status}`; // a parked (person-held) card is never touched
   if (L.NON_RESOLVABLE_CAUSES.includes(cause)) return 'a cause only a person or the engine can change';
   if (run.resolverActive) return 'a resolver call is already in flight for this card';
   const rounds = roundLimit(run, cause, origin);
   if (rounds) return rounds;
   if (host.enginePaused()) return 'the engine is paused';
   if ((run.restartTimes ?? []).filter((t) => now - t < 3_600_000).length >= L.RESTART_GUARD) return 'too many restarts in the last hour';
-  if (run.agentRuns >= host.runsLimit(run)) return 'the card used its agent-run limit';
+  const bypass = o.runLimitBypass === true && cause === 'run_limit' && run.resolverExtended?.runs === undefined;
+  if (run.agentRuns >= host.runsLimit(run) && !bypass) return 'the card used its agent-run limit';
   if ((run.resolverRuns ?? 0) >= L.RESOLVER_MAX_AGENT_RUNS) return 'the resolver used its quota on this card';
   if (host.hourly.count(now) >= L.RESOLVER_MAX_PER_HOUR) return 'the hourly resolver cap is reached';
   return null;
@@ -159,6 +192,8 @@ export interface ValidationCtx {
   allowed: ReadonlySet<string>;
   /** Paths the stop reason itself names as scan-flagged fixtures (parsed by code, never from the model). A placeholder rewrite may only touch these. */
   flagged?: ReadonlySet<string>;
+  /** The stop's cause: a cause in `CAUSE_ACTIONS` may use only its listed actions (code, not prompt wording). */
+  cause?: string;
 }
 
 const cap = (s: unknown, n: number, secrets: readonly string[]): string => redact(truncate(String(s ?? '').replace(/\r\n/g, '\n'), n), secrets).trim();
@@ -184,6 +219,10 @@ export function validateAction(json: unknown, ctx: ValidationCtx, secrets: reado
   if (errs.length) return { ok: false, why: `the reply did not match the format (${errs[0]})`, analysis };
   const bad = (why: string) => ({ ok: false as const, why, analysis });
   const run = ctx.run;
+  const only = ctx.cause !== undefined && Object.hasOwn(L.CAUSE_ACTIONS, ctx.cause) ? L.CAUSE_ACTIONS[ctx.cause]! : null;
+  if (only && (typeof o.action !== 'string' || !only.includes(o.action))) return bad(`that action is not allowed for this stop (${ctx.cause})`);
+  if (ctx.cause === 'run_limit' && o.action === 'extend_budget' && o.kind !== 'runs') return bad('only more agent runs can help with the run limit');
+  if (ctx.cause === L.SHIP_SCAN_CAUSE && o.action === 'retry_stage' && o.origin !== 'ship') return bad('a push hold can only be retried through Ship');
   switch (o.action) {
     case 'retry_stage': {
       const origin = o.origin;
@@ -354,6 +393,7 @@ type Prepared = { ok: true; text: string; fn: (r: Run) => void } | { ok: false; 
 
 /** Where the run continues after a fix: the stage that stopped (never `none`/`approval`). */
 function resumeStep(origin: NextStep, run: Run): NextStep {
+  if (origin === 'ship') return 'none'; // a Ready card: Ship runs it again from the top; it is never sent to build
   const ok = (s: NextStep) => s === 'plan' || s === 'plan_review' || s === 'build' || s === 'verify';
   if (ok(origin)) return origin;
   return ok(run.next) ? run.next : 'build';
@@ -396,6 +436,7 @@ async function prepare(host: ResolverHost, key: string, a: ResolverAction, origi
             r.shipSha = undefined;
             r.shipBase = undefined;
           }
+          if (origin === 'ship') r.status = 'queued'; // a Ready card is only picked up again once queued: Verify, then Ship
         },
       };
     }
@@ -574,7 +615,11 @@ export async function resolve(host: ResolverHost, key: string, input: { reason: 
     return { kind: 'skipped' };
   }
   const cause = input.cause ?? classifyCause(input.reason);
-  if (admission(host, run, cause, input.origin)) return { kind: 'skipped' };
+  // the run-limit bypass needs the cause named by the call site, never one recognised from (agent-influenced) text
+  const runLimitBypass = input.cause === 'run_limit';
+  if (admission(host, run, cause, input.origin, { runLimitBypass })) return { kind: 'skipped' };
+  const atRunLimit = runLimitBypass && run.resolverExtended?.runs === undefined;
+  const heldAt = input.origin === 'ship' ? run.shipHold?.at : undefined;
 
   const t0 = host.now();
   // ONE write, BEFORE the model call: the counters are spent and the marker is set, so a crash can never re-run the resolver for this event
@@ -610,17 +655,35 @@ export async function resolve(host: ResolverHost, key: string, input: { reason: 
     for (const p of fixtureContentHold(input.reason)?.paths ?? []) if (resolverPathOk(p)) allowed.add(p);
 
     const prompt = await buildPrompt(host, key, input.reason, input.origin, cause, [...allowed]);
-    const called = await host.call(key, prompt);
+    const called = await host.call(key, prompt, { atRunLimit });
     if (called.kind === 'handled' || host.aborted(key)) return finish({ kind: 'handled' });
     if (called.kind === 'failed') return finish({ kind: 'declined', analysis: '' }, undefined, `Resolver could not decide: ${red(called.reason, 160, secrets)}`);
 
     const flagged = new Set<string>((fixtureContentHold(input.reason)?.paths ?? []).filter(resolverPathOk));
-    const v = validateAction(called.json, { run: host.run(key), cfg: host.cfg(), allowed, flagged }, secrets);
+    const v = validateAction(called.json, { run: host.run(key), cfg: host.cfg(), allowed, flagged, cause }, secrets);
     if (!v.ok) return finish({ kind: 'declined', analysis: v.analysis }, undefined, `Resolver reply refused: ${v.why}`);
     if (v.action.action === 'give_up') return finish({ kind: 'declined', analysis: v.analysis || v.action.reason }, undefined, `Resolver gave up: ${v.action.reason || v.analysis}`);
 
     const prep = await prepare(host, key, v.action, input.origin);
     if (!prep.ok) return finish({ kind: 'declined', analysis: v.analysis }, undefined, `Resolver action ${v.action.action} not applied: ${prep.why}`);
+    if (input.origin === 'ship') {
+      // the hold is re-checked INSIDE the write that applies the action: if Ship held again (another reason, a new attempt) or the card moved, nothing is applied
+      let stale = false;
+      const done = `Resolver (${cause}): ${prep.text}${v.analysis ? ` — ${truncate(v.analysis, 200)}` : ''}`;
+      finish({ kind: 'applied', action: v.action.action }, (r) => {
+        if (r.status !== 'ready' || r.pushedAt || r.shipHold?.kind !== 'scan_findings' || r.shipHold.at !== heldAt) {
+          stale = true;
+          r.history.push({ ts: host.now(), text: `Resolver action ${v.action.action} not applied: the push hold changed while the resolver was working` });
+          return;
+        }
+        prep.fn(r);
+        r.shipHold = undefined; // Ship runs again from the top: every check, a fresh scan of the new tip
+        r.history.push({ ts: host.now(), text: redact(truncate(done, 400), host.secrets(r)) });
+      });
+      if (stale) return { kind: 'declined', analysis: v.analysis };
+      host.note(key, `Resolver: ${prep.text}`);
+      return { kind: 'applied', action: v.action.action, ...(v.action.action === 'exclude_from_push' ? { paths: [...v.action.paths] } : {}) };
+    }
     host.note(key, `Resolver: ${prep.text}`);
     return finish({ kind: 'applied', action: v.action.action }, prep.fn, `Resolver (${input.cause ?? cause}): ${prep.text}${v.analysis ? ` — ${truncate(v.analysis, 200)}` : ''}`);
   } catch (e) {

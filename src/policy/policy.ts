@@ -4,6 +4,7 @@ import { planFixtureRewrite } from '../git/fixture-hold.ts';
 import { HEAL_BUDGET, type HealCause } from '../pipeline/selfheal.ts';
 import { RESOLVER_MAX_PER_CARD } from '../pipeline/resolver-limits.ts';
 import { riskHits, type RiskHit } from './rules.ts';
+import { TAINTED_ACTORS, type Actor } from '../board/types.ts';
 
 export type Policy = 'full-auto' | 'approve-plan' | 'approve-risky' | 'manual-stages';
 export const POLICIES: readonly Policy[] = ['full-auto', 'approve-plan', 'approve-risky', 'manual-stages'];
@@ -61,6 +62,17 @@ export const completeAutoOwnsPush = (cfg: Config): boolean => isCompleteAuto(cfg
 export function effectiveHeal(cfg: Config, cause: HealCause, used: number | undefined): boolean {
   return isCompleteAuto(cfg) && (used ?? 0) < HEAL_BUDGET[cause];
 }
+
+/**
+ * The notes-folder exemption (`.techteam/**`, see `notesExempt` in envelope.ts) may apply right now: Complete auto, read when the check runs,
+ * and only for a run that is not untrusted and whose card was not written by a tainted actor (an unknown author counts as tainted).
+ */
+export function notesExemptionOn(cfg: Config, run: { untrusted?: boolean }, createdBy: Actor | undefined): boolean {
+  return isCompleteAuto(cfg) && run.untrusted !== true && createdBy !== undefined && !TAINTED_ACTORS.includes(createdBy);
+}
+
+/** Complete auto: the scope heal also undoes protected paths the plan listed but may not change. Per settings never heals. */
+export const effectiveListedHeal = (cfg: Config): boolean => isCompleteAuto(cfg);
 
 /**
  * Stuck resolver: Complete auto only, and only while this card's invocation budget is unspent. Per settings never resolves.

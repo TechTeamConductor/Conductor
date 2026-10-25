@@ -20,11 +20,13 @@ import type { StageKey } from '../board/lanes.ts';
 import type { WorkItem } from '../board/index.ts';
 import { Effects } from './effects.ts';
 import { EMPTY_ATTEMPT_NOTE } from './selfheal.ts';
-import { decideApproval, decidedByRunMode, effectiveFirstPlanHold, effectiveFixtureRewrite, effectiveHeal, effectivePolicy, effectiveLiftsHolds } from '../policy/policy.ts';
+import { decideApproval, decidedByRunMode, effectiveFirstPlanHold, effectiveFixtureRewrite, effectiveHeal, effectiveListedHeal, effectivePolicy, effectiveLiftsHolds, notesExemptionOn } from '../policy/policy.ts';
+import { TAINTED_ACTORS } from '../board/types.ts';
+import { RESOLVER_MAX_AGENT_RUNS } from './resolver-limits.ts';
 import { projectKeyOf } from '../context/service.ts';
 import { buildGraph, graphBudgets, isGraphPlan, itemsOf, sanitizeLine, topoOrder, validateTaskGraph } from './graph.ts';
 import { GraphBuilder } from './graph-build.ts';
-import { exemptPaths, postBuildChecks, runBuild, type BuildInput } from './envelope.ts';
+import { exemptPaths, planListed, postBuildChecks, runBuild, type BuildInput, type Exemption } from './envelope.ts';
 import { providerLabel } from '../agents/providers/registry.ts';
 import type { ProviderId } from '../agents/providers/types.ts';
 import type { Role } from '../agents/roles.ts';
@@ -43,7 +45,7 @@ const PROTECTED = '.claude/**, .cursor/**, .codex/**, .agents/**, .mcp.json, AGE
 
 type ReadOnlyStage = 'plan' | 'plan_review' | 'verify';
 /** What a read-only call asks the run to do when it cannot continue (applied at once, or deferred so concurrent calls make ONE transition). */
-export type Hold = { type: 'human'; reason: string; origin: NextStep } | { type: 'pause'; limit: LimitInfo; role?: Role } | { type: 'offline'; message: string };
+export type Hold = { type: 'human'; reason: string; origin: NextStep; /** Set by the call site when it knows the cause (e.g. `run_limit`); never parsed from text. */ cause?: string } | { type: 'pause'; limit: LimitInfo; role?: Role } | { type: 'offline'; message: string };
 type Called = { kind: 'ok'; json: unknown; result: AgentResult; agent: ProviderId } | { kind: 'stop'; hold?: Hold };
 
 /** Eligibility for the Quick Ask fast path is decided on the PLANNER's plan: small, ≤ 3 files, plain relative paths, nothing protected or secret-looking. */
@@ -120,6 +122,7 @@ export class Stages {
       writePromptAudit: (k, name, text) => this.writePromptAudit(k, name, text),
       runsLimit: (r) => this.runsLimit(r),
       scopeRevertHook: (k, listed) => this.scopeRevertHook(k, listed),
+      exemption: (k, plan) => this.exemption(k, plan),
       land: (k, repoPath, sha) => this.land(k, repoPath, sha),
       callAnalysis: async (k, prompt, role, label) => {
         const called = await this.callReadOnly(k, 'plan', prompt, ITEM_NOTE_SCHEMA, this.run(k).worktree, (j) => validateSchema(ITEM_NOTE_SCHEMA, j), { role, label, defer: true });
@@ -173,6 +176,7 @@ export class Stages {
     return {
       key,
       listed,
+      healListed: () => effectiveListedHeal(this.c.cfg()),
       allow: () => {
         const r = this.run(key);
         if (r.fastPath || !effectiveHeal(this.c.cfg(), 'scope_revert', r.scopeRevertsUsed)) return false;
@@ -182,8 +186,14 @@ export class Stages {
       onReverted: ({ paths, backupRef, originalSha }) => {
         this.recordLanded(key, [originalSha]);
         const secrets = this.c.secretsFor(this.run(key));
-        const list = redact(paths.slice(0, 6).join(', '), secrets);
-        const text = `Complete auto reverted files the plan did not list (${list}). The build's original commit is kept as ${backupRef} in the repository.`;
+        // the same split as the scope check: files the plan did not list, and protected files the plan listed but may not change
+        const unlisted = paths.filter((p) => !planListed(p, listed));
+        const listedHere = paths.filter((p) => planListed(p, listed));
+        const parts = [
+          unlisted.length ? `files the plan did not list (${redact(unlisted.slice(0, 6).join(', '), secrets)})` : '',
+          listedHere.length ? `protected files even though the plan listed them (${redact(listedHere.slice(0, 6).join(', '), secrets)})` : '',
+        ].filter(Boolean);
+        const text = `Complete auto reverted ${parts.join(' and ')}. The build's original commit is kept as ${backupRef} in the repository.`;
         this.patch(key, (r) => {
           r.history.push({ ts: this.c.clock.now(), text });
           Effects.enqueue(r, `scope-revert:${r.scopeRevertsUsed ?? 1}`, { kind: 'comment', payload: { body: `🤖 **Out-of-scope files reverted** — ${text}` } }, secrets);
@@ -192,6 +202,12 @@ export class Stages {
         void this.c.effects.flush(key).catch(() => undefined);
       },
     };
+  }
+
+  /** `exemptPaths` for this run, with the notes-folder exemption asked when the scope check runs (mode, trust and card author read then). */
+  exemption(key: string, plan: Plan): Exemption {
+    const run = this.run(key);
+    return exemptPaths(run, plan, { active: () => notesExemptionOn(this.c.cfg(), this.c.store.get(key) ?? { untrusted: true }, this.c.board.item(run.itemId)?.createdBy) });
   }
 
   /** Remember commits Conductor itself put on the checkout: Ship pushes only commits it can find here (anything else is somebody's own work). */
@@ -274,11 +290,14 @@ export class Stages {
     let analysis = '';
     try {
       const out = await resolveStuck(this.resolverHost(), key, { reason: reasonRaw, origin, ...(cause ? { cause } : {}) });
+      if (out.kind === 'applied' && origin === 'ship' && out.action === 'exclude_from_push') await this.noteLeftOutOfPush(key, out.paths ?? []);
       if (out.kind === 'applied' || out.kind === 'handled') return;
       if (out.kind === 'declined') analysis = out.analysis;
     } catch (e) {
       log.warn(`${key}: resolver failed: ${errMsg(e)}`); // never blocks the park below
     }
+    // a Ship hold (origin `ship`) never parks: the card stays Ready with its hold, Ship tries again later and Retry tries now
+    if (origin === 'ship') return;
     const now = this.c.clock.now();
     const secrets = this.c.secretsFor(this.run(key));
     const reason = redact(reasonRaw, secrets); // agent/gate text can carry secrets into the UI, notifications and the board (H3)
@@ -299,6 +318,29 @@ export class Stages {
     this.c.notify(`${key} needs you`, truncate(reason, 160));
   }
 
+  /**
+   * After the resolver left files out of the push (a Ship scan hold): the pushed commits no longer carry them, but the person's local branch
+   * still does. One board comment and one history line, written in code from the paths and short commit ids only, redacted.
+   */
+  private async noteLeftOutOfPush(key: string, paths: string[]): Promise<void> {
+    const run = this.run(key);
+    const repoPath = this.c.cfg().repos.find((x) => x.name === run.repo)?.path;
+    let shas: string[] = [];
+    if (repoPath && paths.length && /^[0-9a-f]{40}$/.test(run.baseSha) && run.commitSha && /^[0-9a-f]{40}$/.test(run.commitSha)) {
+      const out = await gitOk(repoPath, ['--literal-pathspecs', 'log', '--no-color', '--format=%h', `${run.baseSha}..${run.commitSha}`, '--', ...paths]).catch(() => '');
+      shas = out.split('\n').map((x) => x.trim()).filter((x) => /^[0-9a-f]{4,40}$/.test(x)).slice(0, 10);
+    }
+    const secrets = this.c.secretsFor(run);
+    const files = redact(paths.slice(0, 6).join(', '), secrets);
+    const where = shas.length ? `commit(s) ${shas.join(', ')}` : 'its commits';
+    const text = `Complete auto left ${files} out of the push. Your local branch still has them in ${where}. Do not push or merge that branch by hand until you have removed them.`;
+    this.patch(key, (r) => {
+      r.history.push({ ts: this.c.clock.now(), text });
+      Effects.enqueue(r, `ship-exclude:${r.resolverUsed ?? 0}`, { kind: 'comment', payload: { body: `🤖 **Left out of the push** — ${text}` } }, secrets);
+    });
+    await this.c.effects.flush(key).catch(() => undefined);
+  }
+
   /** Resolver calls across all cards in the last hour (in memory). */
   private resolverHits: number[] = [];
 
@@ -314,13 +356,15 @@ export class Stages {
       scanEntries: (r) => this.c.scanEntriesFor(r),
       repoPath: (r) => this.c.cfg().repos.find((x) => x.name === r.repo)?.path ?? null,
       readArtifact: (k, name, fallback) => this.c.store.readArtifact(k, name, fallback),
-      call: async (k, prompt) => {
+      call: async (k, prompt, o) => {
         const run = this.run(k);
-        const called = await this.callReadOnly(k, 'plan', prompt, RESOLVER_SCHEMA, run.worktree, (j) => validateSchema(RESOLVER_SCHEMA, j), { role: 'planning', label: 'resolver', defer: true });
+        const called = await this.callReadOnly(k, 'plan', prompt, RESOLVER_SCHEMA, run.worktree, (j) => validateSchema(RESOLVER_SCHEMA, j), { role: 'planning', label: 'resolver', defer: true, runLimitBypass: o?.atRunLimit === true });
         if (called.kind === 'ok') return { kind: 'ok', json: called.json };
         const hold = called.hold;
         if (!hold) return { kind: 'handled' }; // aborted
         if (hold.type === 'human') return { kind: 'failed', reason: hold.reason };
+        // a Ready card (a Ship hold) is never moved to paused: it keeps its hold, and the account's pause is already recorded
+        if (this.run(k).status === 'ready') return { kind: 'failed', reason: hold.type === 'offline' ? 'no network' : 'a usage limit' };
         await this.applyHold(k, hold); // a usage limit or a lost network is a real pause, not a stuck card
         return { kind: 'handled' };
       },
@@ -340,14 +384,34 @@ export class Stages {
   }
 
   /**
-   * Crash recovery (`Engine.recover`): a run found with the resolver marker set was stopped mid-resolution. The counter is already spent,
-   * so the resolver does NOT run again for that event: the marker is cleared and the run parks as stuck, in one synchronous write.
+   * Crash recovery (`Engine.recover`): a run found with the resolver marker set was stopped mid-resolution. The counters are already spent
+   * (never refunded), so the resolver does NOT run again for that event. A Ship-hold resolve (origin `ship`): the marker is cleared and the
+   * card stays Ready with its hold. Otherwise, once per run, the STOPPED stage is re-queued in the same synchronous write that clears the
+   * marker (a repeat stop goes through toNeedsHuman again and the normal caps decide); a second crash parks the run as stuck.
    */
   async parkAfterResolverCrash(key: string): Promise<void> {
     const r0 = this.c.store.get(key);
     const marker = r0?.resolverActive;
     if (!r0 || !marker) return;
     const now = this.c.clock.now();
+    if (marker.origin === 'ship') {
+      this.patch(key, (r) => {
+        r.resolverActive = undefined;
+        r.history.push({ ts: now, text: 'Conductor stopped while the Stuck resolver looked at the push hold; the card stays done with its hold' });
+      });
+      return;
+    }
+    const stage = marker.origin;
+    if ((r0.resolverCrashRequeues ?? 0) < 1 && (stage === 'plan' || stage === 'plan_review' || stage === 'build' || stage === 'verify')) {
+      this.patch(key, (r) => {
+        r.resolverActive = undefined;
+        r.resolverCrashRequeues = (r.resolverCrashRequeues ?? 0) + 1;
+        r.status = 'queued';
+        r.next = stage;
+        r.history.push({ ts: now, text: `Conductor stopped while the Stuck resolver was working; running ${stage} again once` });
+      });
+      return;
+    }
     const secrets = this.c.secretsFor(r0);
     const reason = 'Conductor stopped while the Stuck resolver was working on this card. The resolver does not run twice for the same stop, so it needs a person.';
     const body = `🤖 **Conductor needs you**\n\n${reason}\n\n_To retry: move this card back to **To do** (or use Retry in the dashboard). Anything you add as a comment is included in the next attempt._`;
@@ -565,6 +629,39 @@ export class Stages {
   }
 
   /**
+   * Complete auto, once per run: the card description changed BEFORE anything was built (no commit, no task graph). The run takes the new
+   * text and plans again from scratch: approval is decided again (the old approval is cleared), no budget is reset, and the person's restart
+   * path is not used. A deleted card, anything already built, or a second change still holds. Returns true when the run re-plans.
+   */
+  private integrityReplan(key: string, item: WorkItem | null): boolean {
+    const run = this.run(key);
+    if (!item || run.commitSha || run.graph || !effectiveHeal(this.c.cfg(), 'integrity_replan', run.integrityReplans)) return false;
+    this.patch(key, (r) => {
+      r.integrityReplans = (r.integrityReplans ?? 0) + 1;
+      r.title = item.title;
+      r.description = item.description ?? '';
+      r.descHash = sha1(item.description ?? '');
+      if (TAINTED_ACTORS.includes(item.createdBy)) r.untrusted = true; // re-derived from the card; never cleared here
+      r.rev += 1;
+      r.next = 'plan';
+      r.loop = 1;
+      r.planApproved = false;
+      r.approvedBy = undefined;
+      r.approvedBulk = undefined;
+      r.planReviewDone = false;
+      r.planReviewRounds = 0;
+      r.holdReasons = undefined;
+      r.risks = undefined;
+      r.forcedHold = undefined;
+      r.verdict = null;
+      r.feedback = undefined;
+      r.history.push({ ts: this.c.clock.now(), text: `Complete auto: the card description changed before anything was built; planning again with the new text (rev ${r.rev})` });
+    });
+    this.note(key, 'plan', 'The card description changed before anything was built. Complete auto is planning again with the new text, once.');
+    return true;
+  }
+
+  /**
    * One read-only agent call with validation, one corrective retry, hang/max-turn retry, limit pausing and
    * the per-card agent-run cap. Returns {kind:'stop'} after it has already moved the run to paused/needs_human/aborted.
    */
@@ -575,7 +672,7 @@ export class Stages {
     schema: Schema,
     cwd: string,
     validate: (json: unknown) => string[],
-    opts: { role?: Role; label?: string; defer?: boolean } = {},
+    opts: { role?: Role; label?: string; defer?: boolean; /** The resolver's own call for an explicit `run_limit` stop: bounded by RESOLVER_MAX_AGENT_RUNS instead of the card cap. */ runLimitBypass?: boolean } = {},
   ): Promise<Called> {
     const stop = async (hold?: Hold): Promise<Called> => {
       if (opts.defer) return { kind: 'stop', hold };
@@ -585,11 +682,13 @@ export class Stages {
     let corrective = '';
     let retried = false;
     let turnsFactor = 1;
+    const startRuns = this.run(key).agentRuns;
+    const cap = (run: Run): number => (opts.runLimitBypass ? Math.max(this.runsLimit(run), startRuns + Math.max(0, RESOLVER_MAX_AGENT_RUNS - (run.resolverRuns ?? 0))) : this.runsLimit(run));
     for (let attempt = 0; attempt < 4; attempt++) {
       const run = this.run(key);
       if (this.c.signal(key).aborted) return stop();
-      if (run.agentRuns >= this.runsLimit(run)) {
-        return stop({ type: 'human', reason: `This card has used its limit of ${this.runsLimit(run)} agent runs. Review the work so far, then move it back to To do to continue.`, origin: run.next });
+      if (run.agentRuns >= cap(run)) {
+        return stop({ type: 'human', reason: `This card has used its limit of ${this.runsLimit(run)} agent runs. Review the work so far, then move it back to To do to continue.`, origin: run.next, cause: 'run_limit' });
       }
       this.patch(key, (r) => {
         r.agentRuns += 1;
@@ -677,7 +776,7 @@ export class Stages {
   /** Apply what a read-only call asked for (nothing for an abort). */
   async applyHold(key: string, hold: Hold | undefined): Promise<void> {
     if (!hold) return;
-    if (hold.type === 'human') return this.toNeedsHuman(key, hold.reason, hold.origin);
+    if (hold.type === 'human') return this.toNeedsHuman(key, hold.reason, hold.origin, undefined, hold.cause);
     if (hold.type === 'offline') return this.pauseForOffline(key, hold.message);
     return this.onLimitHit(key, hold.limit, hold.role);
   }
@@ -816,7 +915,10 @@ export class Stages {
     if (!(await this.ensureWorkspace(key))) return;
     run = this.run(key);
     const { item, problem } = this.integrity(run);
-    if (problem) return this.toNeedsHuman(key, problem, 'plan');
+    if (problem) {
+      if (this.integrityReplan(key, item)) return;
+      return this.toNeedsHuman(key, problem, 'plan');
+    }
     const repo = this.repo(run);
     const comments = item ? this.c.board.comments(item.id).filter((c) => c.author === 'user').slice(-20).map((c) => truncate(c.body, 2000)) : [];
     // keep the stored project context fresh without ever holding the run up (cheap no-op when nothing changed)
@@ -1009,8 +1111,11 @@ export class Stages {
       r.stageStartedAt = this.c.clock.now();
     });
     await this.applyStage(key, 'building');
-    const { problem } = this.integrity(run);
-    if (problem) return this.toNeedsHuman(key, problem, 'plan');
+    const { item: card, problem } = this.integrity(run);
+    if (problem) {
+      if (this.integrityReplan(key, card)) return;
+      return this.toNeedsHuman(key, problem, 'plan');
+    }
     const plan = this.c.store.readArtifact<Plan | null>(key, `plan-${run.rev}.json`, null);
     if (!plan) return this.toNeedsHuman(key, 'The approved plan is missing; re-planning is needed.', 'plan');
     if (!(await this.ensureWorkspace(key))) return;
@@ -1031,7 +1136,8 @@ export class Stages {
     if (head && head !== known && head !== run.baseSha && !(await this.hasUncommitted(run.worktree))) {
       const scope = await this.fastPathScopeProblem(run, plan, head);
       if (scope) return this.toNeedsHuman(key, scope, 'build');
-      const secretProblem = await postBuildChecks(run.worktree, run.baseSha, exemptPaths(run, plan), this.c.scanEntriesFor(run), known, { deferFixtureShapes: this.c.shipEffective() });
+      const ex = this.exemption(key, plan);
+      const secretProblem = await postBuildChecks(run.worktree, run.baseSha, ex.paths, this.c.scanEntriesFor(run), known, { deferFixtureShapes: this.c.shipEffective(), notes: ex.notes });
       if (secretProblem) {
         if (this.scheduleFixtureRewrite(key, secretProblem, head)) return;
         return this.toNeedsHuman(key, secretProblem, 'build');
@@ -1098,7 +1204,7 @@ export class Stages {
       r.agentRuns += 1;
     });
     if (run.agentRuns + 1 > this.runsLimit(run)) {
-      return this.toNeedsHuman(key, `This card has used its limit of ${this.runsLimit(run)} agent runs.`, 'build');
+      return this.toNeedsHuman(key, `This card has used its limit of ${this.runsLimit(run)} agent runs.`, 'build', undefined, 'run_limit');
     }
     // Everything that makes a builder safe (eligibility, provider guard, no-push env, git-meta restore, guard check, commit guard,
     // branch scans) is the envelope's job; the stage only records facts and routes the outcome.
@@ -1146,7 +1252,8 @@ export class Stages {
       onEvent: this.emitter(key, 'build', run.loop, run.rev),
       signal: this.c.signal(key),
       secrets,
-      planPaths: exemptPaths(run, plan),
+      planPaths: this.exemption(key, plan).paths,
+      notes: this.exemption(key, plan).notes,
       scopeRevert: this.scopeRevertHook(key, plan.filesToChange.map((f) => f.path)),
       scanEntries: this.c.scanEntriesFor(run),
       deferFixtureShapes: this.c.shipEffective(),
@@ -1181,7 +1288,8 @@ export class Stages {
         // the builder may have committed by itself: accept real work instead of calling it "no changes"
         const headNow = await gitOk(buildWt, ['rev-parse', 'HEAD']).catch(() => '');
         if (headNow && headNow !== tip) {
-          const selfProblem = await postBuildChecks(buildWt, run.baseSha, exemptPaths(run, plan), this.c.scanEntriesFor(run), tip, { deferFixtureShapes: this.c.shipEffective() });
+          const ex = this.exemption(key, plan);
+          const selfProblem = await postBuildChecks(buildWt, run.baseSha, ex.paths, this.c.scanEntriesFor(run), tip, { deferFixtureShapes: this.c.shipEffective(), notes: ex.notes });
           if (selfProblem) {
             if (this.scheduleFixtureRewrite(key, selfProblem)) return;
             return this.toNeedsHuman(key, selfProblem, 'build');
@@ -1366,8 +1474,11 @@ export class Stages {
       r.stageStartedAt = this.c.clock.now();
     });
     await this.applyStage(key, 'verifying');
-    const { problem } = this.integrity(run);
-    if (problem) return this.toNeedsHuman(key, problem, 'plan');
+    const { item: card, problem } = this.integrity(run);
+    if (problem) {
+      if (this.integrityReplan(key, card)) return;
+      return this.toNeedsHuman(key, problem, 'plan');
+    }
     const plan = this.c.store.readArtifact<Plan | null>(key, `plan-${run.rev}.json`, null);
     if (!plan) return this.toNeedsHuman(key, 'The approved plan is missing; re-planning is needed.', 'plan');
 

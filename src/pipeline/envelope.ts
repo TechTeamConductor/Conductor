@@ -16,6 +16,8 @@ import type { ScanEnvEntry } from '../git/branchscan.ts';
 import { testOrFixturePath } from '../git/fixture-hold.ts';
 import { revertGitMeta, snapshotGitMeta } from '../git/meta.ts';
 import { errMsg, truncate } from '../util.ts';
+import { lstat } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { AccountRef } from '../accounts/types.ts';
 import { AccountIsolationError, accountBuildEnv, isolationMessage } from '../accounts/env.ts';
 
@@ -76,6 +78,8 @@ export interface BuildInput {
   secrets: string[];
   /** The plan's file list (scope check). */
   planPaths: string[];
+  /** The notes-folder exemption (`exemptPaths(...).notes`), judged per changed path when the scope check runs. Absent ⇒ none. */
+  notes?: NotesScope | null;
   /** Called with the provider's guard facts right after `prepare` (the stage records them on the run). */
   onPrepared: (prep: BuildPrep) => void;
   /** Called with the provider's result before the git-meta check (the stage records the session / refunds a limit hit). */
@@ -89,7 +93,7 @@ export interface BuildInput {
    * directory and commit that, once. `allow` is asked first (the stage owns the mode, plan type and once-per-run budget); `onReverted`
    * records what happened. Absent ⇒ the build is held exactly as before.
    */
-  scopeRevert?: { key: string; /** Every path the plan lists: a violating path the plan itself asked for is never reverted. */ listed: string[]; allow: () => boolean; onReverted: (r: { paths: string[]; backupRef: string; /** The build commit that was reverted on top of: it stays in history, so Ship must know it is Conductor's. */ originalSha: string }) => void };
+  scopeRevert?: { key: string; /** Every path the plan lists: a violating path the plan itself asked for is never reverted, unless `healListed()` says so. */ listed: string[]; /** Complete auto, read when the check runs: also undo plan-listed protected paths that are not notes-exempt. */ healListed?: () => boolean; allow: () => boolean; onReverted: (r: { paths: string[]; backupRef: string; /** The build commit that was reverted on top of: it stays in history, so Ship must know it is Conductor's. */ originalSha: string }) => void };
   /**
    * The branch scan's .env entries (name + value), so only secret-like values stop a build (C1). Absent ⇒ `secrets` is used as plain values,
    * which fails closed (every value qualifies).
@@ -195,16 +199,17 @@ export async function runBuild(i: BuildInput): Promise<BuildOutcome> {
   }
 
   // 7 — this attempt's changes must pass the scope check; the branch since the run base must pass the secret scan
-  let problem = await postBuildProblem(i.worktree, i.baseSha, i.planPaths, i.scanEntries ?? i.secrets, attemptBase, { deferFixtureShapes: i.deferFixtureShapes });
+  let problem = await postBuildProblem(i.worktree, i.baseSha, i.planPaths, i.scanEntries ?? i.secrets, attemptBase, { deferFixtureShapes: i.deferFixtureShapes, notes: i.notes });
   let sha = committed.sha;
   let files = committed.files;
-  if (problem && problem.kind === 'scope' && i.scopeRevert && !problem.paths.some((p) => planListed(p, i.scopeRevert!.listed)) && i.scopeRevert.allow()) {
+  // the violating paths are already net of the notes exemption; a listed one is undone only when `healListed()` (Complete auto) says so
+  if (problem && problem.kind === 'scope' && i.scopeRevert && (!problem.paths.some((p) => planListed(p, i.scopeRevert!.listed)) || i.scopeRevert.healListed?.() === true) && i.scopeRevert.allow()) {
     const healed = await revertOutOfScope(i, attemptBase, committed.sha, problem.paths, label);
     if (healed.ok) {
       i.scopeRevert.onReverted({ paths: healed.reverted, backupRef: healed.backupRef, originalSha: committed.sha });
       sha = healed.sha;
       files = files.filter((f) => !healed.reverted.includes(f));
-      problem = await postBuildProblem(i.worktree, i.baseSha, i.planPaths, i.scanEntries ?? i.secrets, attemptBase, { deferFixtureShapes: i.deferFixtureShapes });
+      problem = await postBuildProblem(i.worktree, i.baseSha, i.planPaths, i.scanEntries ?? i.secrets, attemptBase, { deferFixtureShapes: i.deferFixtureShapes, notes: i.notes });
       if (!problem && files.length === 0) {
         // everything the builder did was out of scope: the directory goes back to where this attempt started (the backup ref keeps the commit)
         await W.resetToCommit(i.worktree, attemptBase).catch(() => undefined);
@@ -217,7 +222,7 @@ export async function runBuild(i: BuildInput): Promise<BuildOutcome> {
 }
 
 /** Exact match or directory prefix, like the scope check's allow list. */
-function planListed(path: string, listed: readonly string[]): boolean {
+export function planListed(path: string, listed: readonly string[]): boolean {
   return listed.map((a) => a.replace(/^\.\//, '').replace(/\/+$/, '')).filter(Boolean).some((a) => path === a || path.startsWith(a + '/'));
 }
 
@@ -258,9 +263,80 @@ async function revertOutOfScope(
   }
 }
 
-/** Protected files a plan may list and still pass the post-build scope check: ONLY when a person approved that plan individually. Auto and bulk approvals get none. */
-export function exemptPaths(run: { approvedBy?: 'auto' | 'human'; approvedBulk?: boolean }, plan: { filesToChange: { path: string }[] }): string[] {
-  return run.approvedBy === 'human' && run.approvedBulk !== true ? plan.filesToChange.map((f) => f.path) : [];
+/** The notes folder: the repo-root `.techteam/`, matched case-sensitively. */
+const NOTES_ROOT = '.techteam/';
+
+/** What `notesExempt` needs about one changed path, all decided by code. `regularFile`: a regular file (or absent) on BOTH sides of the diff. */
+export interface NotesCtx {
+  /** Complete auto, read when the check runs. */
+  completeAuto: boolean;
+  /** The run is not untrusted and its card's author is not tainted (S3b). */
+  trusted: boolean;
+  /** Every path the plan lists. */
+  listed: readonly string[];
+  regularFile: boolean;
+}
+
+/**
+ * Pure. A changed path that is protected may still pass the scope check when ALL of these hold: Complete auto; a trusted run; the path is
+ * under the repo-root `.techteam/` (case-sensitive) with at least one plain segment below it; nothing below `.techteam/` is protected on its
+ * own (`.techteam/CLAUDE.md`, `.techteam/.claude/x`, `.techteam/.gitattributes`, `.techteam/.envrc` stay protected); a plan entry covers it;
+ * and it is a regular file on both sides of the diff (no symlink, no gitlink). A rename's source is judged on its own by the caller.
+ */
+export function notesExempt(path: string, ctx: NotesCtx): boolean {
+  if (!ctx.completeAuto || !ctx.trusted || !ctx.regularFile) return false;
+  if (typeof path !== 'string' || !path.startsWith(NOTES_ROOT) || path.length > 400) return false;
+  if (/[\x00-\x1f\x7f\\]/.test(path)) return false;
+  const rest = path.slice(NOTES_ROOT.length);
+  if (!rest || rest.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')) return false;
+  if (W.isProtectedPath(rest)) return false;
+  return planListed(path, ctx.listed);
+}
+
+/** The notes-folder exemption for one run: every plan entry, and whether it may apply, asked when the scope check runs (fail-safe). */
+export interface NotesScope {
+  listed: string[];
+  active: () => boolean;
+}
+
+/** What a scope check may waive: `paths` (a person's individual approval: every listed path, prefix-matched, unchanged) or `notes` (per path). */
+export interface Exemption {
+  paths: string[];
+  notes: NotesScope | null;
+}
+
+/**
+ * Protected files a plan may list and still pass the post-build scope check. A person's individual approval: every path the plan lists
+ * (unchanged, in every mode). Any other approval (automatic, bulk): none, except the notes-exempt subset when `ctx` is given, which is
+ * judged path by path by `notesExempt` when the check runs.
+ */
+export function exemptPaths(run: { approvedBy?: 'auto' | 'human'; approvedBulk?: boolean }, plan: { filesToChange: { path: string }[] }, ctx?: { active: () => boolean }): Exemption {
+  const listed = plan.filesToChange.map((f) => f.path);
+  if (run.approvedBy === 'human' && run.approvedBulk !== true) return { paths: listed, notes: null };
+  return { paths: [], notes: ctx ? { listed, active: ctx.active } : null };
+}
+
+/** Regular file (or absent) at `path` in the base commit, in HEAD and in the directory: anything else (symlink, gitlink, tree) or any error ⇒ false. */
+async function regularBothSides(worktree: string, base: string, path: string): Promise<boolean> {
+  try {
+    const top = (await gitOk(worktree, ['rev-parse', '--show-toplevel'])).trim();
+    for (const rev of [base, 'HEAD']) {
+      const out = await gitOk(top, ['--literal-pathspecs', 'ls-tree', '-z', rev, '--', path]);
+      const entries = out.split('\0').filter(Boolean);
+      if (entries.length > 1) return false;
+      if (entries.length === 1 && !/^100(644|755) blob [0-9a-f]{40}\t/.test(entries[0]!)) return false;
+      if (entries.length === 1 && entries[0]!.slice(entries[0]!.indexOf('\t') + 1) !== path) return false;
+    }
+    try {
+      const st = await lstat(join(top, path));
+      if (!st.isFile()) return false;
+    } catch (e) {
+      if ((e as { code?: string }).code !== 'ENOENT') return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -268,7 +344,7 @@ export function exemptPaths(run: { approvedBy?: 'auto' | 'human'; approvedBulk?:
  * "the builder changed" them. Commits the builder makes during the attempt are still in that diff. The secret scan stays
  * against the run base. Omit `scopeSince` to judge scope from the run base, which is the fail-closed default.
  */
-export async function postBuildChecks(worktree: string, baseSha: string, planPaths: string[], secrets: readonly (string | ScanEnvEntry)[], scopeSince?: string, opts?: { deferFixtureShapes?: boolean }): Promise<string | null> {
+export async function postBuildChecks(worktree: string, baseSha: string, planPaths: string[], secrets: readonly (string | ScanEnvEntry)[], scopeSince?: string, opts?: { deferFixtureShapes?: boolean; notes?: NotesScope | null }): Promise<string | null> {
   return (await postBuildProblem(worktree, baseSha, planPaths, secrets, scopeSince, opts))?.text ?? null;
 }
 
@@ -280,19 +356,42 @@ export interface PostBuildProblem {
   text: string;
 }
 
-export async function postBuildProblem(worktree: string, baseSha: string, planPaths: string[], secrets: readonly (string | ScanEnvEntry)[], scopeSince?: string, opts: { deferFixtureShapes?: boolean } = {}): Promise<PostBuildProblem | null> {
+export async function postBuildProblem(worktree: string, baseSha: string, planPaths: string[], secrets: readonly (string | ScanEnvEntry)[], scopeSince?: string, opts: { deferFixtureShapes?: boolean; notes?: NotesScope | null } = {}): Promise<PostBuildProblem | null> {
   const scopeBase = scopeSince && /^[0-9a-f]{40}$/i.test(scopeSince) ? scopeSince : baseSha;
   const diff = await W.diffAgainst(worktree, scopeBase);
   // Conductor replaces a tracked `.conductor` symlink with a real directory and writes `.cursor/cli.json` itself.
   // Those paths are not the builder's change, and `commitAll` does not put them in the product commit (B-1).
   const conductorOwned = (p: string) => p === '.conductor' || p.startsWith('.conductor/') || p === '.cursor/cli.json';
   const paths = diff.files.flatMap((f) => [f.path, ...(f.from ? [f.from] : [])]).filter((p) => !conductorOwned(p)); // a rename's SOURCE counts too (M6)
-  const violations = W.diffScopeViolations(paths, planPaths);
+  let violations = W.diffScopeViolations(paths, planPaths);
+  const notes = opts.notes ?? null;
+  if (violations.length && notes) {
+    // the notes exemption, per concrete path, decided when the check runs (the mode and the run's trust are read now)
+    const on = notes.active();
+    const exempt = new Map<string, boolean>();
+    for (const v of violations) {
+      const regularFile = on && v.startsWith(NOTES_ROOT) ? await regularBothSides(worktree, scopeBase, v) : false;
+      exempt.set(v, notesExempt(v, { completeAuto: on, trusted: on, listed: notes.listed, regularFile }));
+    }
+    // a rename's source is judged on its own; when it is a protected path that is not exempt, the target is not exempt either
+    // (so `.claude/x` -> `.techteam/x` is held or healed as a whole: the source restored, the target removed)
+    for (const f of diff.files) {
+      if (f.from && exempt.get(f.path) === true && W.isProtectedPath(f.from) && exempt.get(f.from) !== true) exempt.set(f.path, false);
+    }
+    violations = violations.filter((v) => exempt.get(v) !== true);
+  }
   if (violations.length) {
+    const listedAll = notes?.listed ?? [];
+    const unlisted = violations.filter((v) => !planListed(v, listedAll));
+    const listed = violations.filter((v) => planListed(v, listedAll));
+    const parts = [
+      unlisted.length ? `The builder changed protected files that the plan did not list: ${unlisted.slice(0, 6).join(', ')}.` : '',
+      listed.length ? `These are protected files even though the plan listed them: ${listed.slice(0, 6).join(', ')}.` : '',
+    ].filter(Boolean);
     return {
       kind: 'scope',
       paths: violations,
-      text: `The builder changed protected files that the plan did not list: ${violations.slice(0, 6).join(', ')}. Review them (they are committed on the branch) before continuing.`,
+      text: `${parts.join(' ')} Review them (they are committed on the branch) before continuing.`,
     };
   }
   let leaks = await scanBranchForSecrets(worktree, baseSha, secrets);

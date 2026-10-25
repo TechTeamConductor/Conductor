@@ -247,3 +247,103 @@ test('T5 engine: stored limitRule "wait" — Per settings pauses at a Claude lim
     } finally { await h.cleanup(); }
   }
 });
+
+// ───────────────────────── Complete auto gaps, Rev 2 item 5: the switch to Complete auto approves eligible waiting plans (T8, B3, S7, S8, C5, R2) ─────────────────────────
+import { readFileSync, writeFileSync } from 'node:fs';
+import { dirname, resolve as resolvePath } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { exemptPaths } from '../src/pipeline/envelope.ts';
+import { tmpDir } from './helpers/tmp-repo.ts';
+
+const SWITCH_LINE = 'Plan approved automatically when Complete auto was switched on';
+type ApiMod = typeof import('../src/server/api.ts');
+const switchApi = (mod: ApiMod, h: Harness, o: { cfg?: () => any; save?: (c: any) => void } = {}) => {
+  let cur: any = o.cfg ? o.cfg() : h.cfg;
+  const api = new mod.Api({ engine: h.engine, store: h.store, board: h.board, csrf: 'x', version: 't', getConfig: () => cur, saveConfig: (c: any) => { o.save?.(c); cur = c; }, persistent: () => ({ repos: {} }) as any, health: async () => ({}) as any, probe: async () => ({ ok: true, detail: '', durationMs: 1 }) });
+  return { api, put: (b: any) => api.handle('PUT', '/api/run-mode', new URLSearchParams(), b) as Promise<any>, cfg: () => cur };
+};
+/** Waiting plans of every kind under the stored approve-plan policy: ENG-1 plain (eligible), ENG-2 imported, ENG-3 risky, ENG-4 large, ENG-5 untrusted flag, ENG-6 designed. */
+async function waitingPlans(h: Harness): Promise<string[]> {
+  h.scenario({ claude: { 'ENG-3': { plan: [{ json: RISKY }] }, 'ENG-4': { plan: [{ json: { complexity: 'L' } }] }, '*': { plan: [{ json: {} }] } } });
+  const k = [
+    h.issue('plain'),
+    h.board.createItem({ projectId: h.projectId, title: 'imported', description: 'x', lane: 'todo' }, 'import').key,
+    h.issue('risky'),
+    h.issue('large'),
+    h.issue('untrusted flag'),
+    h.board.createItem({ projectId: h.projectId, title: 'designed', description: 'x', lane: 'todo' }, 'design').key,
+  ];
+  await h.settle();
+  h.store.update('ENG-5', (r) => { r.untrusted = true; r.forcedHold = false; });
+  for (const key of k) assert.equal(h.run(key).status, 'awaiting_approval', key);
+  return k;
+}
+
+test('T8 / S7: switching Per settings -> Complete auto approves ONLY the plans Per settings would let a person approve in bulk, recorded as automatic and bulk', async () => {
+  const h = await makeHarness({ config: (c) => void ((c.pipeline as any).policy = 'approve-plan') });
+  try {
+    const k = await waitingPlans(h);
+    const mod = await import('../src/server/api.ts');
+    const { put } = switchApi(mod, h);
+    const r = (await put({ runMode: 'complete-auto', confirm: true })).json;
+    assert.equal(r.changed, true);
+    assert.deepEqual(r.approvedOnSwitch, { approved: 1, skipped: 0 });
+    const plain = h.run('ENG-1');
+    assert.deepEqual([plain.status, plain.approvedBy, plain.approvedBulk], ['queued', 'auto', true], 'never recorded as a person (human)');
+    assert.ok(lines(h, 'ENG-1').includes(SWITCH_LINE));
+    assert.ok(!lines(h, 'ENG-1').some((l) => /you, from the waiting list/.test(l)));
+    for (const key of k.slice(1)) assert.equal(h.run(key).status, 'awaiting_approval', `${key}: forced, untrusted, tainted or risky stays waiting`);
+    assert.deepEqual(exemptPaths(plain, { filesToChange: [{ path: '.github/workflows/ci.yml' }] }).paths, [], 'no wider exemption than a bulk approval');
+    await h.settle();
+    assert.equal(h.run('ENG-1').status, 'ready');
+  } finally { await h.cleanup(); }
+});
+
+test('S7 mutation: eligibility worked out with the Complete auto short-circuit (or skipped) would approve forced, tainted and risky plans; the T8 test sees it', async () => {
+  const ROOT_API = resolvePath(dirname(fileURLToPath(import.meta.url)), '..', 'src/server/api.ts');
+  let text = readFileSync(ROOT_API, 'utf8');
+  for (const [from, to] of [
+    ['.filter((r) => this.perSettingsBlock(r) === null)', ".filter((r) => r.status === 'awaiting_approval')"],
+    ['if (!run || run.rev !== w.rev || this.perSettingsBlock(run) !== null)', 'if (!run || run.rev !== w.rev)'],
+  ]) {
+    assert.ok(text.includes(from), from);
+    text = text.replace(from, to);
+  }
+  text = text.replace(/from '(\.\.?\/[^']+)'/g, (_m, r: string) => `from '${pathToFileURL(resolvePath(dirname(ROOT_API), r)).href}'`);
+  const file = `${tmpDir('api-mutant')}/api-mutant.ts`;
+  writeFileSync(file, text);
+  const mutantMod = (await import(pathToFileURL(file).href)) as ApiMod;
+  const h = await makeHarness({ config: (c) => void ((c.pipeline as any).policy = 'approve-plan') });
+  try {
+    const k = await waitingPlans(h);
+    const r = (await switchApi(mutantMod, h).put({ runMode: 'complete-auto', confirm: true })).json;
+    assert.notDeepEqual(r.approvedOnSwitch, { approved: 1, skipped: 0 }, 'the mutant approves more than the eligible plan');
+    assert.ok(k.slice(1).some((key) => h.run(key).status !== 'awaiting_approval'), 'a forced / tainted / risky plan was approved by the mutant: the T8 assertions fail');
+  } finally { await h.cleanup(); }
+});
+
+test('C5 / S8 / R2: re-confirming while already in Complete auto, a refused save, and a plan replaced before the approval approve nothing', async () => {
+  const h = await makeHarness({ config: (c) => void ((c.pipeline as any).policy = 'approve-plan') });
+  try {
+    h.scenario({ claude: { '*': { plan: [{ json: {} }] } } });
+    const key = h.issue('plain');
+    await h.settle();
+    assert.equal(h.run(key).status, 'awaiting_approval');
+    const mod = await import('../src/server/api.ts');
+    // already in Complete auto, push consent missing: the re-ack path records the consent and approves nothing
+    const ack = switchApi(mod, h, { cfg: () => ({ ...h.cfg, pipeline: { ...h.cfg.pipeline, runMode: 'complete-auto', completeAutoPushAck: undefined } }) });
+    const a = (await ack.put({ runMode: 'complete-auto', confirm: true })).json;
+    assert.equal(a.approvedOnSwitch, undefined);
+    assert.equal(typeof ack.cfg().pipeline.completeAutoPushAck, 'number');
+    assert.equal(h.run(key).status, 'awaiting_approval');
+    // a refused save
+    const refused = switchApi(mod, h, { save: () => { throw new Error('disk full'); } });
+    await assert.rejects(refused.put({ runMode: 'complete-auto', confirm: true }), (e: any) => e.status === 500);
+    assert.equal(h.run(key).status, 'awaiting_approval');
+    // the plan is replaced (a new rev) between the snapshot and the approval: skipped as stale
+    const stale = switchApi(mod, h, { save: () => void h.store.update(key, (r) => void (r.rev += 1)) });
+    const s = (await stale.put({ runMode: 'complete-auto', confirm: true })).json;
+    assert.deepEqual(s.approvedOnSwitch, { approved: 0, skipped: 1 });
+    assert.equal(h.run(key).status, 'awaiting_approval');
+  } finally { await h.cleanup(); }
+});

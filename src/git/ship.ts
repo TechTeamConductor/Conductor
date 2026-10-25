@@ -62,9 +62,14 @@ export interface ShipInput {
   beforePush?: () => Promise<string | null> | string | null;
 }
 
+/**
+ * What kind of hold this is, set in code at each hold site (data only: it grants nothing and changes no push path). `scan_findings` is the
+ * push scan having RUN and named files; every other hold is `other`. The Stuck resolver admits `scan_findings` only (an allow-list).
+ */
+export type HoldKind = 'scan_findings' | 'other';
 export interface Hold {
   ok: false;
-  hold: { reason: string };
+  hold: { reason: string; kind: HoldKind };
 }
 export interface Prepared {
   /** The scanned sha. Persist it BEFORE pushShip. */
@@ -95,7 +100,7 @@ export interface PushInput {
 }
 export type PushResult = { ok: true; sha: string; pushed: boolean } | Hold;
 
-const hold = (reason: string): Hold => ({ ok: false, hold: { reason: redact(reason).slice(0, 600) } });
+const hold = (reason: string, kind: HoldKind = 'other'): Hold => ({ ok: false, hold: { reason: redact(reason).slice(0, 600), kind } });
 const short = (sha: string): string => sha.slice(0, 8);
 
 // ───────────────────────────── target / remote validation ─────────────────────────────
@@ -598,7 +603,7 @@ async function prepareUnlocked(input: ShipInput): Promise<PrepareResult> {
   }
   if (!scanned.ok) {
     const names = scanned.commits.slice(0, 5).map((s) => nameOf(s, owners, back));
-    return hold(`Blocked by ${names.length ? names.join(', ') : 'the push scan'}: ${scanned.reason}`);
+    return hold(`Blocked by ${names.length ? names.join(', ') : 'the push scan'}: ${scanned.reason}`, scanned.files.length > 0 ? 'scan_findings' : 'other');
   }
 
   // 5. the sha that was scanned is the sha that is pushed

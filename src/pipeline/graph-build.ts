@@ -23,7 +23,7 @@ import { git, gitOk } from '../git/exec.ts';
 import { redact } from '../redact.ts';
 import { truncate } from '../util.ts';
 import type { PipelineCtx } from './context.ts';
-import { exemptPaths, postBuildChecks, runBuild, type BuildInput } from './envelope.ts';
+import { postBuildChecks, runBuild, type BuildInput, type Exemption } from './envelope.ts';
 import { EMPTY_ATTEMPT_NOTE } from './selfheal.ts';
 import { effectiveFixtureRewrite, effectiveHeal } from '../policy/policy.ts';
 import { ANALYSIS_ROLES, ancestorsOf, itemMarker, newNonce, parseItemMarker, pickReadyBuilds, propagateBlocked, readySet, sanitizeLine, stripInvisible } from './graph.ts';
@@ -66,6 +66,8 @@ export interface GraphHost {
   runsLimit(run: Run): number;
   /** C2: the envelope's scope-revert permission for this run (Complete auto, reviewed plan, once). */
   scopeRevertHook(key: string, listed: string[]): NonNullable<BuildInput['scopeRevert']>;
+  /** `exemptPaths` for this run, with the notes-folder exemption asked when the scope check runs. */
+  exemption(key: string, plan: Plan): Exemption;
   /** `mergeOntoCurrent` that also records the commits it lands (Ship's Conductor-recorded set). */
   land(key: string, repoPath: string, sha: string): Promise<Awaited<ReturnType<typeof W.mergeOntoCurrent>>>;
   /**
@@ -410,7 +412,7 @@ export class GraphBuilder {
     const repo = h.repo(run);
     const it = this.item(key, id);
     const limit = h.runsLimit(run);
-    if (run.agentRuns + 1 > limit) return h.toNeedsHuman(key, `This card has used its limit of ${limit} agent runs.`, 'build');
+    if (run.agentRuns + 1 > limit) return h.toNeedsHuman(key, `This card has used its limit of ${limit} agent runs.`, 'build', undefined, 'run_limit');
 
     // 1) who builds it (nothing is recorded before this succeeds, so a refusal leaves the item pending)
     await h.c.freshHealth();
@@ -490,7 +492,8 @@ export class GraphBuilder {
       onEvent: h.emitter(key, 'build', cur.loop, run.rev),
       signal: h.c.signal(key),
       secrets,
-      planPaths: exemptPaths(run, plan),
+      planPaths: h.exemption(key, plan).paths,
+      notes: h.exemption(key, plan).notes,
       scopeRevert: h.scopeRevertHook(key, plan.filesToChange.map((f) => f.path)),
       scanEntries: h.c.scanEntriesFor(run),
       deferFixtureShapes: h.c.shipEffective(),
@@ -589,7 +592,8 @@ export class GraphBuilder {
     const repo = h.repo(run);
     const dir = wt ?? run.worktree;
     if (how !== 'built') {
-      const problem = await postBuildChecks(dir, run.baseSha, exemptPaths(run, plan), h.c.scanEntriesFor(run), scopeSince, { deferFixtureShapes: h.c.shipEffective() });
+      const ex = h.exemption(key, plan);
+      const problem = await postBuildChecks(dir, run.baseSha, ex.paths, h.c.scanEntriesFor(run), scopeSince, { deferFixtureShapes: h.c.shipEffective(), notes: ex.notes });
       if (problem) {
         if (this.queueFixtureRewrite(key, id, problem, dir === run.worktree ? sha : undefined)) return 'stop';
         this.setItem(key, id, (x) => {

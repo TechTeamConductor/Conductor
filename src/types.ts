@@ -27,7 +27,8 @@ export type RunStatus =
   | 'finished'; // human marked the card done
 
 /** The next step the engine will execute for a run. */
-export type NextStep = 'plan' | 'plan_review' | 'approval' | 'build' | 'verify' | 'none';
+/** `ship` is an ORIGIN only (a Ship hold handed to the Stuck resolver): no code path stores `run.next = 'ship'`. */
+export type NextStep = 'plan' | 'plan_review' | 'approval' | 'build' | 'verify' | 'ship' | 'none';
 
 /** Dashboard board column (derived server-side so the UI stays dumb). */
 export type BoardColumn =
@@ -346,8 +347,11 @@ export interface Run {
   shipBase?: string;
   /** The developer identity snapshot taken before any agent ran for this run. */
   shipIdentity?: { name: string; email: string };
-  /** Why Ship is holding this card (it stays Ready). */
-  shipHold?: { reason: string; at: number };
+  /**
+   * Why Ship is holding this card (it stays Ready). `kind` is set by code at each hold site (data only): `scan_findings` = the push scan
+   * ran and named files; anything else (or absent, on older records) is `other`. Only `scan_findings` may reach the Stuck resolver.
+   */
+  shipHold?: { reason: string; at: number; kind?: 'scan_findings' | 'other' };
   /** A person pressed "Unblock dependants" on a Ship-held card (epoch ms): dependants fall back to Done-gating for this card. */
   shipUnblockedAt?: number;
   /** Complete-auto Ship-time fixture rewrites already used (one): the builder is asked once to replace credential-shaped test text. */
@@ -368,6 +372,10 @@ export interface Run {
   resolverRuns?: number;
   /** `rewrite_to_placeholder` rounds used (one per card). */
   resolverRewrites?: number;
+  /** Complete auto: automatic re-plans after the card description changed before anything was built (one per run; a second change holds). */
+  integrityReplans?: number;
+  /** Times the stopped stage was re-queued after Conductor stopped mid-resolve (one per run; a second crash parks). Never refunds a counter. */
+  resolverCrashRequeues?: number;
 }
 
 export interface RunMove {

@@ -96,7 +96,7 @@ const KEY_RE = /^[A-Za-z][A-Za-z0-9]{0,15}-\d{1,9}$/;
 const log = logger('api');
 /** M8-4 §2.3/N8: the static confirmation text for turning Complete auto on (names every forced hold). */
 const COMPLETE_AUTO_CONFIRM =
-  'Complete auto approves and builds plans without asking you and moves work to the next account, then the next tool in the job\'s list, at a usage limit. This includes large changes, protected files, plans with more than 8 tasks, imports, Ask and research results, and designed work. Plans already waiting stay waiting until you use Approve waiting plans. The checks (tests, protected-file and secret scans) run on this machine after every build. A credential-shaped string that appears only in a test or fixture file is rewritten once automatically; secret file names and secrets in other files still stop for you. Complete auto also pushes finished work without asking you: to the branch currently checked out in each repository, on that repository\'s push remote, as your own git identity with the ticket key in the commit subject. Only commits Conductor made are pushed, after the secret and protected-file scans pass. The builder agent itself never pushes, and nothing is pushed to the default branch, a protected name (main, master, develop, release...) or by force; if the checked-out branch cannot be used, Conductor pushes to its own conductor/ branch instead. Pushed work is visible to everyone with access to the remote. To turn pushing off, leave Complete auto. Complete auto is the default for new installs; you can switch to Per settings at any time. Accepting this confirm is the one-time push consent: nothing is pushed until you do. Send "confirm": true.';
+  'Complete auto approves and builds plans without asking you and moves work to the next account, then the next tool in the job\'s list, at a usage limit. This includes large changes, protected files, plans with more than 8 tasks, imports, Ask and research results, and designed work. Switching it on also approves the plans already waiting that Per settings would let you approve in bulk (no safety hold, no unverified source, no risky step, not replaced) and starts building them; the others keep waiting. The checks (tests, protected-file and secret scans) run on this machine after every build. A credential-shaped string that appears only in a test or fixture file is rewritten once automatically; secret file names and secrets in other files still stop for you, except that when the push scan flags a file this card added, Complete auto may leave that file out of the push; your local branch keeps it, and the card tells you. Complete auto also pushes finished work without asking you: to the branch currently checked out in each repository, on that repository\'s push remote, as your own git identity with the ticket key in the commit subject. Only commits Conductor made are pushed, after the secret and protected-file scans pass. The builder agent itself never pushes, and nothing is pushed to the default branch, a protected name (main, master, develop, release...) or by force; if the checked-out branch cannot be used, Conductor pushes to its own conductor/ branch instead. Pushed work is visible to everyone with access to the remote. To turn pushing off, leave Complete auto. Complete auto is the default for new installs; you can switch to Per settings at any time. Accepting this confirm is the one-time push consent: nothing is pushed until you do. Send "confirm": true.';
 /** Static confirmation for changing where or as whom Conductor pushes (the push remote, the developer identity). */
 const AUTO_PUSH_CONFIRM =
   'This changes where or as whom Conductor pushes finished work while Complete auto is on: the remote it pushes to, or the git name and email it signs with. Only commits Conductor made are pushed, after the secret and protected-file scans pass; the builder agent itself never pushes, and nothing is pushed to the default branch. Pushed work can be seen by everyone with access to that remote. Send "confirm": true.';
@@ -174,6 +174,12 @@ export class Api {
   private notBulkApprovable(run: Run): 'forced' | 'risky' | 'not_waiting' | null {
     if (run.status !== 'awaiting_approval') return 'not_waiting';
     if (isCompleteAuto(this.d.getConfig())) return null; // Complete auto: nothing waits for a person
+    return this.perSettingsBlock(run);
+  }
+
+  /** The Per-settings eligibility of a waiting plan, independent of the run mode (no Complete auto short-circuit). Null = it may be approved in bulk. */
+  private perSettingsBlock(run: Run): 'forced' | 'risky' | 'not_waiting' | null {
+    if (run.status !== 'awaiting_approval') return 'not_waiting';
     if (run.forcedHold !== false) return 'forced';
     if (run.untrusted === true) return 'forced';
     const createdBy = this.d.board.item(run.key)?.createdBy;
@@ -798,6 +804,10 @@ export class Api {
       const needsAck = runMode === 'complete-auto' && !pushConsentGiven(cfg);
       if (from === runMode && !(needsAck && body.confirm === true)) return { json: { ok: true, runMode, changed: false, waiting: this.waiting(), settings: toSettings(cfg) } };
       if (runMode === 'complete-auto' && body.confirm !== true) throw new ApiFail(400, 'confirm_required', COMPLETE_AUTO_CONFIRM);
+      // An explicit switch from Per settings to Complete auto: the waiting plans Per settings would let a person approve in bulk, worked out
+      // BEFORE the save and without the Complete auto short-circuit (forced, untrusted, tainted, risky are skipped). A snapshot of {key, rev}.
+      const switchingOn = runMode === 'complete-auto' && !isCompleteAuto(cfg);
+      const eligible = switchingOn ? this.d.store.list().filter((r) => this.perSettingsBlock(r) === null).map((r) => ({ key: r.key, rev: r.rev })) : [];
       // B1: build a NEW config (the live one is never mutated); saveConfig persists first and only then swaps memory — a refused save changes nothing
       const next = deepClone(cfg);
       next.pipeline.runMode = runMode;
@@ -809,10 +819,25 @@ export class Api {
         log.error(`run mode change not saved: ${errMsg(e)}`);
         throw new ApiFail(500, 'save_failed', 'The run mode could not be saved, so nothing changed. Details are in the log.');
       }
+      // after a successful save only (a refused save threw above and approved nothing); synchronous: no await between check and approve
+      let autoApproved = 0;
+      let autoSkipped = 0;
+      for (const w of eligible) {
+        const run = this.d.store.get(w.key);
+        if (!run || run.rev !== w.rev || this.perSettingsBlock(run) !== null) { autoSkipped++; continue; } // replaced (stale) or no longer eligible
+        try {
+          this.d.engine.approve(w.key, 'auto', w.rev, false, true); // recorded as automatic and bulk: no protected-file exemption of a person's approval
+        } catch (e) {
+          if (e instanceof EngineError) { autoSkipped++; continue; }
+          throw e;
+        }
+        this.d.store.update(w.key, (r) => void r.history.push({ ts: Date.now(), text: 'Plan approved automatically when Complete auto was switched on' }));
+        autoApproved++;
+      }
       const waiting = this.waiting();
-      log.info(`run mode: ${from} → ${runMode} (waiting: ${waiting.total})`); // counts only: no titles, no keys
+      log.info(`run mode: ${from} → ${runMode} (waiting: ${waiting.total}, approved on switch: ${autoApproved}, skipped: ${autoSkipped})`); // counts only: no titles, no keys
       this.d.engine.invalidate(); // SSE state carries engine.runMode
-      return { json: { ok: true, runMode, changed: from !== runMode, waiting, settings: toSettings(this.d.getConfig()) } };
+      return { json: { ok: true, runMode, changed: from !== runMode, waiting, ...(switchingOn ? { approvedOnSwitch: { approved: autoApproved, skipped: autoSkipped } } : {}), settings: toSettings(this.d.getConfig()) } };
     }
 
     // ───────── Push settings: ONE writer of repos[].pushRemote and developerIdentity (strict; CSRF via http.ts; confirm). Pushing itself follows Complete auto. ─────────

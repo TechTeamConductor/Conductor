@@ -269,16 +269,19 @@ test('T4 run-mode API: strict body, confirm to turn on, idempotent same-mode, PU
     // on
     const before = cur;
     r = (await put({ runMode: 'complete-auto', confirm: true })).json;
-    assert.deepEqual([r.changed, r.runMode, r.waiting.total, r.waiting.bulkApprovable], [true, 'complete-auto', 1, 1]);
-    assert.deepEqual(r.waiting.eligible, [{ key: waitingKey, rev: h.run(waitingKey).rev, title: 'Waits under approve-plan' }]);
+    // Rev 2 item 5: the explicit switch approves the waiting plan Per settings would let a person approve in bulk
+    assert.deepEqual([r.changed, r.runMode, r.waiting.total, r.waiting.bulkApprovable], [true, 'complete-auto', 0, 0]);
+    assert.deepEqual(r.waiting.eligible, []);
+    assert.deepEqual(r.approvedOnSwitch, { approved: 1, skipped: 0 });
     assert.equal(r.settings.runMode, 'complete-auto');
     assert.deepEqual(r.settings.overriddenByRunMode, ['planApproval', 'policy', 'limitRule']);
     assert.notEqual(cur, before, 'a NEW config object was saved');
     assert.equal(before.pipeline.runMode, 'per-settings', 'the old live object was never mutated');
     assert.equal(typeof cur.pipeline.runModeChangedAt, 'number');
     assert.equal(api.live().engine.runMode, 'complete-auto');
-    assert.equal(api.live().waiting.total, 1, 'M8-5: waiting is on live()');
-    assert.equal(h.run(waitingKey).status, 'awaiting_approval', 'turning it on approves nothing');
+    assert.equal(api.live().waiting.total, 0, 'M8-5: waiting is on live()');
+    assert.equal(h.run(waitingKey).status, 'queued', 'turning it on approved the eligible waiting plan');
+    assert.deepEqual([h.run(waitingKey).approvedBy, h.run(waitingKey).approvedBulk], ['auto', true]);
     // same mode again ⇒ no write
     assert.equal((await put({ runMode: 'complete-auto', confirm: true })).json.changed, false);
     assert.equal(saves, 1);
