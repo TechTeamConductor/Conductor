@@ -28,6 +28,7 @@ import { EMPTY_ATTEMPT_NOTE } from './selfheal.ts';
 import { effectiveFixtureRewrite, effectiveHeal } from '../policy/policy.ts';
 import { ANALYSIS_ROLES, ancestorsOf, itemMarker, newNonce, parseItemMarker, pickReadyBuilds, propagateBlocked, readySet, sanitizeLine, stripInvisible } from './graph.ts';
 import type { Hold } from './stages.ts';
+import type { RecoveryCode } from './recovery.ts';
 import { fence, loadTemplate, planToMarkdown, preamble, render, taskBlock } from './prompts.ts';
 
 const SHA_RE = /^[0-9a-f]{40}$/;
@@ -53,7 +54,7 @@ export interface GraphHost {
   patch(key: string, fn: (r: Run) => void): Run;
   note(key: string, stage: StageName | 'engine', text: string): void;
   /** The ONE stop choke point (the Stuck resolver looks first in Complete auto; callers `return` its result and never continue their own flow). */
-  toNeedsHuman(key: string, reason: string, origin: NextStep, comment?: string, cause?: string): Promise<void>;
+  toNeedsHuman(key: string, reason: string, origin: NextStep, comment?: string, cause?: string, ladder?: RecoveryCode): Promise<void>;
   /** M8-3 `onLimitHit`: the account's pause, then a re-route under the limit rule (restart on the next account, or pause). */
   pauseForLimit(key: string, limit: LimitInfo, role?: Role): Promise<void>;
   finishSession(key: string, res: AgentResult): void;
@@ -420,7 +421,7 @@ export class GraphBuilder {
     const rt = route({ role, complexity: run.complexity, roles: cfg.roles, states: h.c.routeStates(role), now: h.c.clock.now(), label: providerLabel, rule: h.c.limitRule() });
     if (!rt.ok) {
       if (rt.kind === 'paused') return h.pauseForLimit(key, { provider: rt.provider, account: rt.account, resetsAt: rt.pauseUntil, message: rt.reason }, role);
-      return h.toNeedsHuman(key, rt.reason, 'build');
+      return h.toNeedsHuman(key, rt.reason, 'build', undefined, undefined, 'no_route');
     }
     const cand = rt.candidates[0]!;
     const builder = h.c.agents.provider(cand.id);
@@ -535,7 +536,7 @@ export class GraphBuilder {
         });
         if (res.errorKind === 'limit') return h.pauseForLimit(key, { ...(res.limit ?? { resetsAt: null, message: res.error ?? 'limit' }), provider: out.provider, account: cand.account }, role);
         if (res.errorKind === 'network') return h.applyHold(key, { type: 'offline', message: res.error ?? 'network unreachable' });
-        if (res.errorKind === 'spawn') return h.toNeedsHuman(key, res.error ?? 'agent could not start', 'build');
+        if (res.errorKind === 'spawn') return h.toNeedsHuman(key, res.error ?? 'agent could not start', 'build', undefined, undefined, 'agent_start');
         if (await h.looksOffline(res)) {
           h.refundRun(key);
           return h.applyHold(key, { type: 'offline', message: res.error ?? 'network unreachable' });

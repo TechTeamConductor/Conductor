@@ -2,6 +2,7 @@
 // every push goes to a directory under the test's own temp root, and a `git` shim on PATH records every push argv.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { recovering } from './helpers/recovery.ts';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -500,15 +501,15 @@ test('a fixture the builder does not fix holds Ship on the second pass: the card
   }
 });
 
-test('a secret in a source (non-test) file still stops at the local commit, exactly as before', async () => {
+test('a secret in a source (non-test) file still stops at the local commit, exactly as before (A1: Complete auto waits on the Recovery ladder instead of parking)', async () => {
   const w = await world();
   const { h } = w;
   try {
     h.scenario({ cursor: { '*': { build: [writes('src/leak.mjs', `export const token = "${FAKE_TOKEN}";\n`)] } } });
     const key = h.issue('Leak');
     await h.settle();
-    assert.equal(h.run(key).status, 'needs_human');
-    assert.match(h.run(key).needsHuman!.reason, /refused to commit/, 'the commit guard itself refuses (the branch scan is a second line)');
+    recovering(h.run(key));
+    assert.match(h.run(key).recovery!.reason, /refused to commit/, 'the commit guard itself refuses (the branch scan is a second line)');
     assert.deepEqual(w.pushes(), []);
   } finally {
     await h.cleanup();

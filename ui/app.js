@@ -410,7 +410,9 @@ function renderLive() {
   updateTitle();
   tick();
 }
-const needYouCount = () => (S.state ? S.state.runs.filter((r) => r.column === 'needs_human' || r.column === 'plan_ready').length : 0);
+/* A card that recovers by itself (a non-placeholder Recovery-ladder wait) does not need you: it is left out of the attention count and highlight. */
+const selfRecovering = (r) => !!(r && r.recovery && !r.recovery.placeholder);
+const needYouCount = () => (S.state ? S.state.runs.filter((r) => (r.column === 'needs_human' && !selfRecovering(r)) || r.column === 'plan_ready').length : 0);
 function updateTitle() {
   const n = needYouCount();
   const t = (n ? `(${n}) ` : '') + 'Conductor';
@@ -2423,7 +2425,7 @@ function updateBoard() {
     setText(col.count, total);
     col.count.setAttribute('aria-label', plural(total, 'card'));
     col.el.classList.toggle('is-empty', !total);
-    col.el.classList.toggle('is-attn', !!c.attn && total > 0);
+    col.el.classList.toggle('is-attn', !!c.attn && total - list.filter(selfRecovering).length > 0);
     col.el.classList.toggle('is-ask', !!c.ask && total > 0);
     toggleHidden(col.empty, total > 0);
   }
@@ -2474,7 +2476,9 @@ function updateSummary(byCol, extra, rx) {
   const n = (id) => byCol.get(id).length + ((extra && extra.get(id)) || []).length + ((rx && rx.get(id)) || []).length;
   const working = n('planning') + n('building') + n('verifying');
   const items = [];
-  if (n('needs_human')) items.push({ col: 'needs_human', cls: 'st-needs_human', ic: 'alert', n: n('needs_human'), text: 'in Stuck resolver' });
+  const recov = byCol.get('needs_human').filter(selfRecovering).length;
+  if (n('needs_human') - recov) items.push({ col: 'needs_human', cls: 'st-needs_human', ic: 'alert', n: n('needs_human') - recov, text: 'in Stuck resolver' });
+  if (recov) items.push({ col: 'needs_human', cls: 'st-paused', ic: 'clock', n: recov, text: 'self-recovering' });
   if (n('plan_ready')) items.push({ col: 'plan_ready', cls: 'st-plan_ready', ic: 'clipboard', n: n('plan_ready'), text: 'in Plan review' });
   if (n('ready')) items.push({ col: 'ready', cls: 'st-ready', ic: 'check', n: n('ready'), text: 'done' });
   if (working) items.push({ col: working === n('building') ? 'building' : 'planning', cls: 'st-building', ic: 'code', n: working, text: 'working' });
@@ -2585,13 +2589,14 @@ function updateCard(el, r) {
   const icKey = working ? 'dot' : r.column;
   if (p._ic !== icKey) { p._ic = icKey; p.ic.replaceChildren(working ? h('span', { class: 'dot pulse' }) : icon(COLUMN_ICON[r.column] || 'info')); }
   if (live) { setText(p.lbl, ''); setTimer(p.timer, 't0', r.stageStartedAt); toggleHidden(p.tail, false); }
+  else if (selfRecovering(r) && r.recovery.nextAt) { setText(p.lbl, 'next try in '); setTimer(p.timer, 't1', r.recovery.nextAt); toggleHidden(p.tail, false); }
   else if (r.status === 'paused' && r.pausedUntil) { setText(p.lbl, 'resumes in '); setTimer(p.timer, 't1', r.pausedUntil); toggleHidden(p.tail, false); }
   else if (WAITING_COLUMNS.includes(r.column) && r.updatedAt) { setText(p.lbl, 'waiting '); setTimer(p.timer, 't0', r.updatedAt); toggleHidden(p.tail, false); }
   else toggleHidden(p.tail, true);
 
   const consentHold = r.column === 'ready' && !!(S.state.settings && S.state.settings.pushConsentNeeded) && currentRunMode() === 'complete-auto';
-  const reason = (r.column === 'needs_human' && r.needsHuman ? r.needsHuman.reason : '') || (consentHold ? PUSH_CONSENT_CARD : '') || M.shipHoldText(r);
-  const cardBadge = r.status === 'parked' ? 'Parked by you — move it to To do' : r.status === 'awaiting_approval' ? 'Needs your approval' : '';
+  const reason = (r.column === 'needs_human' && r.needsHuman ? r.needsHuman.reason : '') || recoveryLine(r) || (consentHold ? PUSH_CONSENT_CARD : '') || M.shipHoldText(r);
+  const cardBadge = r.recovery ? (r.recovery.placeholder ? 'Waiting — Retry needed for now' : 'Self-recovering') : r.status === 'parked' ? 'Parked by you — move it to To do' : r.status === 'awaiting_approval' ? 'Needs your approval' : '';
   setText(p.badgeT, cardBadge); toggleHidden(p.badge, !cardBadge);
   setText(p.reason, reason); toggleHidden(p.reason, !reason);
 
@@ -2830,12 +2835,24 @@ function renderDetailPanels() {
   fillPanel('timeline', renderTimeline(d));
 }
 
+/* Recovery ladder (Complete auto): derived from the run's `recovery` (fixed sentences and counters only). */
+const RECOVERY_RUNG = { wait: 'Waiting' };
+/* A placeholder wait (no automatic step for this kind of stop yet) never continues by itself: say so. */
+const RECOVERY_PLACEHOLDER = 'No agent runs while it waits. For now a person\u2019s Retry is needed to start it again.';
+function recoveryLine(r) {
+  const rec = r && r.recovery;
+  if (!rec) return '';
+  if (rec.placeholder) return `${RECOVERY_RUNG[rec.rung] || rec.rung} · attempt ${rec.attempt} · ${rec.lastReason} ${RECOVERY_PLACEHOLDER}`;
+  return `${RECOVERY_RUNG[rec.rung] || rec.rung} · attempt ${rec.attempt} · next try ${fmtWhen(rec.nextAt)} · ${rec.lastReason}`;
+}
+
 /* ───────────────────────── overview ───────────────────────── */
 function activityNodes(r) {
   const working = WORKING_COLUMNS.includes(r.column);
   const live = working && r.stageStartedAt;
   const out = [activitySentence(r, live)];
   if (live) out.push(' · ', h('span', { class: 't-elapsed', data: { t0: r.stageStartedAt } }, ''));
+  else if (selfRecovering(r) && r.recovery.nextAt) out.push(' · next try in ', h('span', { class: 't-until', data: { t1: r.recovery.nextAt } }, ''));
   else if (r.status === 'paused' && r.pausedUntil) out.push(' · resumes in ', h('span', { class: 't-until', data: { t1: r.pausedUntil } }, ''));
   else if (WAITING_COLUMNS.includes(r.column) && r.updatedAt) out.push(' · waiting ', h('span', { class: 't-elapsed', data: { t0: r.updatedAt } }, ''));
   return out;
@@ -2852,7 +2869,9 @@ function nextAction(r) {
     case 'awaiting_approval': return 'Plan review: read the plan, then approve it so Cursor can start building.';
     case 'needs_human': return r.needsHuman ? `Sort out the blocker below, then press ${retryLabel(r)}.` : 'Check the run, then press Retry.';
     case 'ready': return `Done${r.unverified ? '. Look closely: this run is unverified' : ''}. Press Push to commit only this ticket’s files as you and push the branch already checked out. The branch is not switched or merged.`;
-    case 'paused': return r.pausedUntil ? `On hold by a usage limit. It resumes automatically at ${fmtWhen(r.pausedUntil)}, or press Resume now to try immediately.` : 'On hold by a usage limit. It resumes automatically.';
+    case 'paused': if (r.recovery && r.recovery.placeholder) return `Waiting without running agents: there is no automatic step for this kind of stop yet. For now a person\u2019s Retry is needed: press ${retryLabel(r)} to start it again.`;
+      if (r.recovery) return `Self-recovering: Conductor checks again at ${fmtWhen(r.recovery.nextAt)} and continues by itself. Nothing for you to do. Check now runs that check at once; Retry starts the card again.`;
+      return r.pausedUntil ? `On hold by a usage limit. It resumes automatically at ${fmtWhen(r.pausedUntil)}, or press Resume now to try immediately.` : 'On hold by a usage limit. It resumes automatically.';
     case 'parked': return 'Parked in Backlog: nothing runs. Press Move to To do to restart it (it re-plans and keeps the work so far).';
     case 'queued': return 'Waiting for a free worker slot. Nothing for you to do.';
     case 'running': return r.agent ? `${AGENT_LABEL[r.agent] || r.agent} is working. Nothing for you to do.` : 'Working. Nothing for you to do.';
@@ -2875,7 +2894,7 @@ function renderOverview(d) {
   const bar = h('div', { class: 'actions' });
   if (d.canApprove) bar.appendChild(actBtn(d, 'approve', 'Approve plan', 'tick', 'btn-primary', () => actApprove(d.key)));
   if (d.canRetry) bar.appendChild(actBtn(d, 'retry', retryLabel(d), 'refresh', d.status === 'needs_human' ? 'btn-primary' : '', () => actRetry(d.key)));
-  if (d.status === 'paused') bar.appendChild(actBtn(d, 'resume', 'Resume now', 'play', 'btn-primary', () => actResume(d.key)));
+  if (d.status === 'paused') bar.appendChild(actBtn(d, 'resume', d.recovery ? 'Check now' : 'Resume now', 'play', 'btn-primary', () => actResume(d.key)));
   if (d.status === 'parked') bar.appendChild(actBtn(d, 'move:todo', 'Move to To do (restart)', 'play', 'btn-primary', () => actMove(d.key, 'todo', `${d.key} restarted.`)));
   if (d.canPark) bar.appendChild(actBtn(d, 'move:backlog', 'Park in Backlog', 'archive', '', () => actMove(d.key, 'backlog', `${d.key} parked in Backlog.`)));
   if (d.canFinish) bar.appendChild(actBtn(d, 'move:done', 'Mark done', 'tick', '', () => actMove(d.key, 'done', `${d.key} marked done.`)));
@@ -2890,7 +2909,13 @@ function renderOverview(d) {
       h('b', null, 'Stuck resolver'), h('div', { class: 'pre' }, d.needsHuman.reason),
       h('p', { class: 'muted' }, 'Stopped before: ' + (d.needsHuman.origin === 'approval' ? 'approval' : STAGE_LABEL[d.needsHuman.origin] || d.needsHuman.origin)))));
   }
-  if (d.status === 'paused' && d.pausedUntil) {
+  if (d.recovery) {
+    root.appendChild(h('div', { class: 'callout c-limit' }, icon('clock'), h('div', { class: 'callout-body' },
+      h('b', null, d.recovery.placeholder ? 'Waiting (Retry needed for now)' : 'Self-recovering'), h('div', { class: 'pre' }, d.recovery.placeholder ? d.recovery.lastReason + ' ' + RECOVERY_PLACEHOLDER : d.recovery.lastReason),
+      d.recovery.placeholder
+        ? h('p', { class: 'muted' }, `${RECOVERY_RUNG[d.recovery.rung] || d.recovery.rung} · attempt ${d.recovery.attempt}`)
+        : h('p', { class: 'muted' }, `${RECOVERY_RUNG[d.recovery.rung] || d.recovery.rung} · attempt ${d.recovery.attempt} · next try ${fmtWhen(d.recovery.nextAt)} (in `, h('span', { class: 'num', data: { t1: d.recovery.nextAt } }, ''), ')'))));
+  } else if (d.status === 'paused' && d.pausedUntil) {
     root.appendChild(h('div', { class: 'callout c-limit' }, icon('clock'), h('div', { class: 'callout-body' },
       h('b', null, 'Paused by a usage limit'), h('div', { class: 'pre' }, 'Resumes automatically at ' + fmtWhen(d.pausedUntil) + ' (in '),
       h('span', { class: 'num', data: { t1: d.pausedUntil } }, ''), ')')));

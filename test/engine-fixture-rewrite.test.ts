@@ -2,6 +2,7 @@
 // Per settings, a production path, a secret file name, and a second failure still stop for a person. Nothing is pushed.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { recovering } from './helpers/recovery.ts';
 import { makeHarness, type Harness } from './helpers/harness.ts';
 
 const TOKEN = `ghp_${'A'.repeat(36)}`;
@@ -64,7 +65,7 @@ test('Per settings still stops on the same test file', async () => {
   }
 });
 
-test('Complete auto still stops for a production path and a secret file name', async () => {
+test('Complete auto still stops for a production path and a secret file name (A1: Complete auto waits on the Recovery ladder instead of parking)', async () => {
   for (const files of [{ 'src/connection-store.ts': SECRET_TS }, { 'certs/server.pem': 'not-a-key\n' }] as Record<string, string>[]) {
     const h = await harness('complete-auto');
     try {
@@ -72,8 +73,8 @@ test('Complete auto still stops for a production path and a secret file name', a
       const key = h.issue('Do not leak');
       await h.settle();
       const r = h.run(key);
-      assert.equal(r.status, 'needs_human', JSON.stringify(Object.keys(files)));
-      assert.match(r.needsHuman?.reason ?? '', /secret/i);
+      recovering(r);
+      assert.match(r.recovery?.reason ?? '', /secret/i);
       assert.equal(r.secretFixtureRewrites, undefined);
       assert.equal(builds(h).length, 1);
     } finally {
@@ -82,7 +83,7 @@ test('Complete auto still stops for a production path and a secret file name', a
   }
 });
 
-test('a second test-file failure under Complete auto still needs a person', async () => {
+test('a second test-file failure under Complete auto still needs a person (A1: Complete auto waits on the Recovery ladder instead of parking)', async () => {
   const h = await harness('complete-auto');
   try {
     h.scenario({
@@ -95,10 +96,10 @@ test('a second test-file failure under Complete auto still needs a person', asyn
     const key = h.issue('Still secret');
     await h.settle();
     const r = h.run(key);
-    assert.equal(r.status, 'needs_human');
+    recovering(r);
     assert.equal(r.secretFixtureRewrites, 1);
     assert.equal(builds(h).length, 2);
-    assert.match(r.needsHuman?.reason ?? '', /connection-store\.test\.ts/);
+    assert.match(r.recovery?.reason ?? '', /connection-store\.test\.ts/);
   } finally {
     await h.cleanup();
   }

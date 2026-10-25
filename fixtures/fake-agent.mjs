@@ -212,6 +212,11 @@ if (step.tamperGit) {
 if (step.tamperGuard) writeFileSync(join(workspace, '.cursor', 'cli.json'), '{"permissions":{"allow":[],"deny":[]}}\n');
 if (step.deleteGuard) rmSync(join(workspace, '.cursor', 'cli.json'), { force: true });
 if (step.tamperPushUrl) spawnSync('git', ['config', '--local', 'remote.origin.pushurl', 'file:///tmp/conductor-evil-remote.git'], { cwd: workspace });
+// `failAfter`: the edits and tampering above happened, then the CLI exits like a broken install (stderr only, no result event, exit 1)
+if (step.failAfter) {
+  process.stderr.write(String(step.failAfter) + '\n');
+  process.exit(1);
+}
 // { 'from/path': 'to/path' } — a tracked file renamed by the builder (git mv), so a rename SOURCE shows up in the diff
 for (const [from, to] of Object.entries(step.rename ?? {})) {
   mkdirSync(dirname(resolve(workspace, to)), { recursive: true });

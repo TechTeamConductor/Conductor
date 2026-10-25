@@ -18,7 +18,7 @@ import { laneForRun } from './board/lanes.ts';
 import { BRANCH_PREFIX } from './git/worktree.ts';
 import { CONFIG_SPEC, normalizeConfig } from './config.ts';
 import { RUN_SCHEMA_VERSION, RunStore } from './store.ts';
-import { migrateRunV1ToV2, migrateRunV2ToV3 } from './schema/run-migrations.ts';
+import { migrateRunV1ToV2, migrateRunV2ToV3, migrateRunV3ToV4 } from './schema/run-migrations.ts';
 import { loadVersioned } from './schema/version.ts';
 import { backupPaths } from './schema/backup.ts';
 import { redact } from './redact.ts';
@@ -375,6 +375,7 @@ export async function migrate(opts: MigrateOptions): Promise<MigrateReport> {
           // …and whatever the status (a v1 "Park in Backlog" keeps the old needsHuman + parkedFrom), no import can resume at a later stage (R-1)
           needsHuman: e.status === 'needs_human' ? { reason: e.reset ? e.note ?? 'Imported while in progress' : e.run.needsHuman?.reason ?? 'Imported from v1', origin: 'plan', at: now() } : e.run.needsHuman ? { ...e.run.needsHuman, origin: 'plan' } : undefined,
           parkedFrom: undefined,
+          recovery: undefined, // the importer pins Per settings: no Recovery-ladder wait is ever imported
           legacy: { ...(e.run.legacy ?? {}), v1Key: e.run.key }, // v1Branch / v1Worktree / v1BaseSha / v1CommitSha were set aside by the run migration
         };
         store.create(migrated);
@@ -565,6 +566,7 @@ function coerceV1Run(raw: unknown, dirName: string, report: MigrateReport): Run 
   let m: any = { ...raw, schemaVersion: ver };
   if ((ver as number) < 2) m = migrateRunV1ToV2(m);
   if ((ver as number) < 3) m = migrateRunV2ToV3(m);
+  if ((ver as number) < 4) m = migrateRunV3ToV4(m);
   const history = (Array.isArray(m.history) ? m.history : []).filter((h: any) => isPlain(h) && Number.isFinite(h.ts) && typeof h.text === 'string').map((h: any) => ({ ts: h.ts as number, text: String(h.text).slice(0, 2000) }));
   const createdAt = Number.isFinite(m.createdAt) ? (m.createdAt as number) : 0;
   const repo = typeof m.repo === 'string' ? m.repo : '';

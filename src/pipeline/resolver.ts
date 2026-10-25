@@ -71,7 +71,7 @@ export interface ResolverHost {
 }
 
 export type ResolverOutcome =
-  | { kind: 'skipped' }
+  | { kind: 'skipped'; /** Set only when admission refused because of the hourly cap (a code constant, never model text): the Recovery ladder waits. */ refused?: 'hourly_cap' }
   | { kind: 'handled' }
   | { kind: 'applied'; action: ResolverAction['action']; /** exclude_from_push: the paths left out (validated, from the run's own diff). */ paths?: string[] }
   | { kind: 'declined'; analysis: string };
@@ -137,6 +137,9 @@ function shipAdmission(run: Run, cause: string, origin: NextStep): string | null
   return null;
 }
 
+/** Admission's refusal text for the hourly cap; `resolve` compares against this constant to report `refused: 'hourly_cap'`. */
+export const HOURLY_CAP_REFUSAL = 'the hourly resolver cap is reached';
+
 /**
  * Why the resolver must NOT run now, or null. Cheap and synchronous: nothing has been written yet. `runLimitBypass`: the call site named the
  * cause `run_limit` explicitly (never recognised from text); then, while the one runs extension is unused, the card cap does not refuse.
@@ -157,7 +160,7 @@ export function admission(host: ResolverHost, run: Run, cause: string, origin: N
   const bypass = o.runLimitBypass === true && cause === 'run_limit' && run.resolverExtended?.runs === undefined;
   if (run.agentRuns >= host.runsLimit(run) && !bypass) return 'the card used its agent-run limit';
   if ((run.resolverRuns ?? 0) >= L.RESOLVER_MAX_AGENT_RUNS) return 'the resolver used its quota on this card';
-  if (host.hourly.count(now) >= L.RESOLVER_MAX_PER_HOUR) return 'the hourly resolver cap is reached';
+  if (host.hourly.count(now) >= L.RESOLVER_MAX_PER_HOUR) return HOURLY_CAP_REFUSAL;
   return null;
 }
 
@@ -617,7 +620,8 @@ export async function resolve(host: ResolverHost, key: string, input: { reason: 
   const cause = input.cause ?? classifyCause(input.reason);
   // the run-limit bypass needs the cause named by the call site, never one recognised from (agent-influenced) text
   const runLimitBypass = input.cause === 'run_limit';
-  if (admission(host, run, cause, input.origin, { runLimitBypass })) return { kind: 'skipped' };
+  const refusal = admission(host, run, cause, input.origin, { runLimitBypass });
+  if (refusal) return refusal === HOURLY_CAP_REFUSAL ? { kind: 'skipped', refused: 'hourly_cap' } : { kind: 'skipped' };
   const atRunLimit = runLimitBypass && run.resolverExtended?.runs === undefined;
   const heldAt = input.origin === 'ship' ? run.shipHold?.at : undefined;
 

@@ -8,6 +8,7 @@ import type { ProviderId } from './agents/providers/types.ts';
 import type { Roles } from './agents/roles.ts';
 import type { LimitRule } from './accounts/limit-rule.ts';
 import type { Accounts, AccountRef } from './accounts/types.ts';
+import type { RunRecovery } from './pipeline/recovery.ts';
 export type { ProviderId };
 export type StageName = 'plan' | 'plan_review' | 'build' | 'verify';
 export type Severity = 'blocker' | 'major' | 'minor' | 'nit';
@@ -325,8 +326,8 @@ export interface Run {
   account?: AccountRef & { name: string };
   /** M8-3: the last automatic move (static wording + labels + the real skip reason, N5). */
   moved?: RunMove;
-  /** M8-3 (B3c): why a `paused` run waits. Absent on records written before M8-3 (treated as a limit unless the reason is `offline`). */
-  pauseKind?: 'limit' | 'offline' | 'resolver';
+  /** M8-3 (B3c): why a `paused` run waits. Absent on records written before M8-3 (treated as a limit unless the reason is `offline`). `recovery` = a Recovery-ladder wait (Complete auto); never counted as a limit pause. */
+  pauseKind?: 'limit' | 'offline' | 'resolver' | 'recovery';
   /** M8-3 (B3b): limit episodes that ENDED IN A PAUSE (successful switches never count); > 6 ⇒ needs_human. */
   limitPauses?: number;
   /** The episode already counted in `limitPauses` (an episode is counted once). */
@@ -376,6 +377,8 @@ export interface Run {
   integrityReplans?: number;
   /** Times the stopped stage was re-queued after Conductor stopped mid-resolve (one per run; a second crash parks). Never refunds a counter. */
   resolverCrashRequeues?: number;
+  /** Recovery ladder (Complete auto, schema v4): why the card waits instead of parking, and when it checks again. Engine-written only. */
+  recovery?: RunRecovery;
 }
 
 export interface RunMove {
@@ -691,6 +694,8 @@ export interface ApiRunSummary {
   forcedHold: boolean;
   /** M8-4 (N3c): while `awaiting_approval`, the plan has risk-rule hits that need the per-card confirmation; `false` otherwise. */
   risky: boolean;
+  /** Recovery ladder (Complete auto): present while the card waits on it ("Self-recovering"). Fixed sentences and counters only. */
+  recovery?: { rung: 'wait'; attempt: number; nextAt: number; lastReason: string; placeholder: boolean } | null;
 }
 export interface ApiSession extends SessionRec {
   resumeCommand: string; // e.g. `cd '/path' && claude --resume <id>`

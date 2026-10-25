@@ -20,7 +20,7 @@ import type { StageKey } from '../board/lanes.ts';
 import type { WorkItem } from '../board/index.ts';
 import { Effects } from './effects.ts';
 import { EMPTY_ATTEMPT_NOTE } from './selfheal.ts';
-import { decideApproval, decidedByRunMode, effectiveFirstPlanHold, effectiveFixtureRewrite, effectiveHeal, effectiveListedHeal, effectivePolicy, effectiveLiftsHolds, notesExemptionOn } from '../policy/policy.ts';
+import { decideApproval, decidedByRunMode, effectiveRecovery, effectiveFirstPlanHold, effectiveFixtureRewrite, effectiveHeal, effectiveListedHeal, effectivePolicy, effectiveLiftsHolds, notesExemptionOn } from '../policy/policy.ts';
 import { TAINTED_ACTORS } from '../board/types.ts';
 import { RESOLVER_MAX_AGENT_RUNS } from './resolver-limits.ts';
 import { projectKeyOf } from '../context/service.ts';
@@ -39,13 +39,15 @@ import { ITEM_NOTE_SCHEMA, PLAN_REVIEW_SCHEMA, PLAN_SCHEMA, VERDICT_SCHEMA } fro
 import { conventionsBlock, fence, loadTemplate, planToMarkdown, preamble, render, taskBlock } from './prompts.ts';
 import { resolve as resolveStuck, type ResolverHost } from './resolver.ts';
 import { RESOLVER_SCHEMA } from './schemas.ts';
+import * as Rec from './recovery.ts';
+import type { RecoveryCode } from './recovery.ts';
 
 const log = logger('stages');
 const PROTECTED = '.claude/**, .cursor/**, .codex/**, .agents/**, .mcp.json, AGENTS.md, agents.override.md, CLAUDE.md, GEMINI.md, .github/**, .husky/**, .git*, .techteam/**, .conductor/**';
 
 type ReadOnlyStage = 'plan' | 'plan_review' | 'verify';
 /** What a read-only call asks the run to do when it cannot continue (applied at once, or deferred so concurrent calls make ONE transition). */
-export type Hold = { type: 'human'; reason: string; origin: NextStep; /** Set by the call site when it knows the cause (e.g. `run_limit`); never parsed from text. */ cause?: string } | { type: 'pause'; limit: LimitInfo; role?: Role } | { type: 'offline'; message: string };
+export type Hold = { type: 'human'; reason: string; origin: NextStep; /** Set by the call site when it knows the cause (e.g. `run_limit`); never parsed from text. */ cause?: string; /** Recovery-ladder code set by the call site from engine facts (never from text). */ ladder?: RecoveryCode } | { type: 'pause'; limit: LimitInfo; role?: Role } | { type: 'offline'; message: string };
 type Called = { kind: 'ok'; json: unknown; result: AgentResult; agent: ProviderId } | { kind: 'stop'; hold?: Hold };
 
 /** Eligibility for the Quick Ask fast path is decided on the PLANNER's plan: small, ≤ 3 files, plain relative paths, nothing protected or secret-looking. */
@@ -111,7 +113,7 @@ export class Stages {
       repo: (r) => this.repo(r),
       patch: (k, fn) => this.patch(k, fn),
       note: (k, st, t) => this.note(k, st, t),
-      toNeedsHuman: (k, reason, origin, comment, cause) => this.toNeedsHuman(k, reason, origin, comment, cause),
+      toNeedsHuman: (k, reason, origin, comment, cause, ladder) => this.toNeedsHuman(k, reason, origin, comment, cause, ladder),
       pauseForLimit: (k, l, role) => this.onLimitHit(k, l, role),
       finishSession: (k, res) => this.finishSession(k, res),
       refundIfLimit: (k, res) => this.refundIfLimit(k, res),
@@ -286,18 +288,23 @@ export class Stages {
    * they do not continue their own flow). Anything else (not eligible, give_up, invalid, model failure) parks exactly as before, with the
    * resolver's analysis appended. `cause` names what stopped the run when the caller knows it; otherwise it is recognised from the wording.
    */
-  async toNeedsHuman(key: string, reasonRaw: string, origin: NextStep, commentRaw?: string, cause?: string): Promise<void> {
+  async toNeedsHuman(key: string, reasonRaw: string, origin: NextStep, commentRaw?: string, cause?: string, ladder?: RecoveryCode): Promise<void> {
     let analysis = '';
+    let hourlyCap = false;
     try {
       const out = await resolveStuck(this.resolverHost(), key, { reason: reasonRaw, origin, ...(cause ? { cause } : {}) });
       if (out.kind === 'applied' && origin === 'ship' && out.action === 'exclude_from_push') await this.noteLeftOutOfPush(key, out.paths ?? []);
       if (out.kind === 'applied' || out.kind === 'handled') return;
       if (out.kind === 'declined') analysis = out.analysis;
+      if (out.kind === 'skipped' && out.refused === 'hourly_cap') hourlyCap = true;
     } catch (e) {
       log.warn(`${key}: resolver failed: ${errMsg(e)}`); // never blocks the park below
     }
     // a Ship hold (origin `ship`) never parks: the card stays Ready with its hold, Ship tries again later and Retry tries now
     if (origin === 'ship') return;
+    // Complete auto: no stop waits for a person. The card waits on the Recovery ladder instead (the class comes from codes, never from text).
+    // the resolver's hourly cap is a gate in front of the stop's own code, never a replacement for it (code review A1-1)
+    if (effectiveRecovery(this.c.cfg())) return this.enterRecovery(key, reasonRaw, origin, Rec.codeFor(ladder, cause), undefined, hourlyCap ? 'resolver_cap' : undefined);
     const now = this.c.clock.now();
     const secrets = this.c.secretsFor(this.run(key));
     const reason = redact(reasonRaw, secrets); // agent/gate text can carry secrets into the UI, notifications and the board (H3)
@@ -316,6 +323,57 @@ export class Stages {
     this.c.emit(key, { agent: 'conductor', stage: run.stage ?? 'engine', kind: 'error', text: `Needs human: ${reason}` });
     await this.c.effects.flush(key);
     this.c.notify(`${key} needs you`, truncate(reason, 160));
+  }
+
+  /**
+   * Recovery ladder (Complete auto): the card waits (status `paused`, pauseKind `recovery`, `pausedUntil = recovery.nextAt`) instead of
+   * parking. ONE write; the board lane stays Active. The engine's cheap check (`Engine.recoveryTick`) decides when it continues; nothing
+   * starts an agent before that. `extra` lets a caller clear its own marker in the same write.
+   */
+  private enterRecovery(key: string, reasonRaw: string, origin: NextStep, code: RecoveryCode, extra?: (r: Run) => void, gate?: 'resolver_cap'): void {
+    const now = this.c.clock.now();
+    const secrets = this.c.secretsFor(this.run(key));
+    const red = (t: string): string => redact(t, secrets);
+    const run = this.patch(key, (r) => {
+      extra?.(r);
+      const resumeAt: NextStep = code === 'no_repo' ? 'plan' : Rec.resumable(origin) ? origin : Rec.resumable(r.next) ? r.next : 'none';
+      // S24: the restart the guard holds back, as the person asked for it (a card already on the ladder counts as the stuck card it replaces)
+      const onLadder = Rec.waiting(r) && r.recovery ? r.recovery.origin : undefined;
+      const was = onLadder !== undefined ? 'needs_human' : r.status === 'parked' ? r.parkedFrom ?? 'running' : r.status;
+      const asked = onLadder !== undefined ? onLadder : r.needsHuman?.origin;
+      const rec = Rec.enter(r.recovery, { code, origin: resumeAt, reason: truncate(red(reasonRaw), 600), now, redact: red, restart: { was, ...(asked ? { origin: asked } : {}) }, ...(gate ? { gate } : {}) });
+      r.recovery = rec;
+      r.status = 'paused';
+      r.pauseKind = 'recovery';
+      r.pausedUntil = rec.nextAt;
+      r.pauseReason = truncate(rec.lastReason, 300);
+      if (resumeAt !== 'none') r.next = resumeAt;
+      r.needsHuman = undefined;
+      r.history.push({ ts: now, text: `Self-recovering (wait, attempt ${rec.attempts}): ${rec.lastReason}` });
+    });
+    this.c.emit(key, { agent: 'conductor', stage: run.stage ?? 'engine', kind: 'note', text: `Self-recovering: ${run.recovery!.lastReason} Next check ${new Date(run.recovery!.nextAt).toLocaleString()}.` });
+  }
+
+  /**
+   * Complete auto was switched off while the card waited on the ladder: it parks as `needs_human` with its last reason (today's Per settings
+   * behaviour). Goes through toNeedsHuman, so the park write stays behind its `effectiveRecovery` (Complete auto) check.
+   */
+  async parkFromRecovery(key: string): Promise<void> {
+    const r0 = this.run(key);
+    if (!Rec.waiting(r0) || !r0.recovery) return;
+    const rec = r0.recovery;
+    this.patch(key, (r) => {
+      r.status = 'queued'; // transient, same tick: the park below follows at once (the scheduler runs after this poll)
+      r.pauseKind = undefined;
+      r.pausedUntil = undefined;
+      r.pauseReason = undefined;
+    });
+    await this.toNeedsHuman(key, rec.reason || rec.lastReason, rec.origin);
+  }
+
+  /** Resolver calls across all cards in the last hour (the cheap check of a `resolver_cap` wait). */
+  resolverHourly(now: number): number {
+    return this.resolverHost().hourly.count(now);
   }
 
   /**
@@ -412,8 +470,13 @@ export class Stages {
       });
       return;
     }
-    const secrets = this.c.secretsFor(r0);
     const reason = 'Conductor stopped while the Stuck resolver was working on this card. The resolver does not run twice for the same stop, so it needs a person.';
+    if (effectiveRecovery(this.c.cfg())) {
+      // S28 in Complete auto: the ladder, never a park; the marker is cleared in the same write
+      this.enterRecovery(key, reason, marker.origin, 'resolver_crash', (r) => void (r.resolverActive = undefined));
+      return;
+    }
+    const secrets = this.c.secretsFor(r0);
     const body = `🤖 **Conductor needs you**\n\n${reason}\n\n_To retry: move this card back to **To do** (or use Retry in the dashboard). Anything you add as a comment is included in the next attempt._`;
     this.patch(key, (r) => {
       r.resolverActive = undefined;
@@ -507,7 +570,7 @@ export class Stages {
     // B3b: an episode that ends in a pause is counted once; more than 6 of them ⇒ a human looks (a provider faking limits cannot stall forever)
     const pauses = (before.limitPauses ?? 0) + (before.limitPausedEpisode === episode ? 0 : 1);
     if (pauses > 6) {
-      return this.toNeedsHuman(key, `This task has hit a usage limit ${pauses - 1} separate times. Check your ${who} plan limits, then move it to To do to retry.`, before.next);
+      return this.toNeedsHuman(key, `This task has hit a usage limit ${pauses - 1} separate times. Check your ${who} plan limits, then move it to To do to retry.`, before.next, undefined, undefined, 'limit_cap');
     }
     this.patch(key, (r) => {
       r.status = 'paused';
@@ -559,7 +622,7 @@ export class Stages {
     const streak = o.streak + 1;
     const episodes = streak === 1 ? o.episodes + 1 : o.episodes;
     if (episodes > OFFLINE_EPISODE_CAP || o.totalMs >= OFFLINE_RUN_CEILING_MS) {
-      return this.toNeedsHuman(key, `This task could not reach the network ${episodes > OFFLINE_EPISODE_CAP ? 'repeatedly' : 'for 24 hours in total'}. Check your connection, then move it to To do to retry.`, before.next);
+      return this.toNeedsHuman(key, `This task could not reach the network ${episodes > OFFLINE_EPISODE_CAP ? 'repeatedly' : 'for 24 hours in total'}. Check your connection, then move it to To do to retry.`, before.next, undefined, undefined, 'offline_cap');
     }
     const wait = backoffFor(streak);
     this.patch(key, (r) => {
@@ -743,8 +806,9 @@ export class Stages {
         case 'network':
           return stop({ type: 'offline', message: res.error ?? 'network unreachable' });
         case 'auth': // not signed in: another attempt cannot help — say how to sign in (the message carries the exact command)
-        case 'isolation':
         case 'spawn':
+          return stop({ type: 'human', reason: res.error ?? 'agent could not start', origin: run.next, ladder: 'agent_start' });
+        case 'isolation': // may follow a spawn (an added account folder): never a transient wait, the ladder keeps it on a placeholder (A2)
           return stop({ type: 'human', reason: res.error ?? 'agent could not start', origin: run.next });
         case 'max_turns':
           if (!retried) {
@@ -776,7 +840,7 @@ export class Stages {
   /** Apply what a read-only call asked for (nothing for an abort). */
   async applyHold(key: string, hold: Hold | undefined): Promise<void> {
     if (!hold) return;
-    if (hold.type === 'human') return this.toNeedsHuman(key, hold.reason, hold.origin, undefined, hold.cause);
+    if (hold.type === 'human') return this.toNeedsHuman(key, hold.reason, hold.origin, undefined, hold.cause, hold.ladder);
     if (hold.type === 'offline') return this.pauseForOffline(key, hold.message);
     return this.onLimitHit(key, hold.limit, hold.role);
   }
@@ -1215,7 +1279,7 @@ export class Stages {
       // nothing may build this card: either every eligible account is at a limit (wait, v1 semantics) or none is eligible (zero spawns, a human decides)
       this.patch(key, (r) => void (r.agentRuns = Math.max(0, r.agentRuns - 1)));
       if (rt.kind === 'paused') return this.onLimitHit(key, { provider: rt.provider, account: rt.account, resetsAt: rt.pauseUntil, message: rt.reason }, role);
-      return this.toNeedsHuman(key, rt.reason, 'build');
+      return this.toNeedsHuman(key, rt.reason, 'build', undefined, undefined, 'no_route');
     }
     const cand = rt.candidates[0]!;
     const builder = this.c.agents.provider(cand.id);
@@ -1348,7 +1412,7 @@ export class Stages {
     }
     } finally {
       const after = this.run(key);
-      const keep = !!after.commitNote && after.next === 'build' && after.status !== 'needs_human';
+      const keep = !!after.commitNote && after.next === 'build' && after.status !== 'needs_human' && !Rec.waiting(after); // a ladder wait drops the folder like a park
       if (!keep) await W.removeDetachedBuild(repo.path, buildWt).catch(() => undefined);
       release();
     }
@@ -1380,7 +1444,7 @@ export class Stages {
       case 'network':
         return this.pauseForOffline(key, res.error ?? 'network unreachable');
       case 'spawn':
-        return this.toNeedsHuman(key, res.error ?? 'agent could not start', 'build');
+        return this.toNeedsHuman(key, res.error ?? 'agent could not start', 'build', undefined, undefined, 'agent_start');
       default: {
         if (await this.looksOffline(res)) {
           this.patch(key, (r) => void (r.agentRuns = Math.max(0, r.agentRuns - 1)));

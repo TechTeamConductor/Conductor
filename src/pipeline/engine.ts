@@ -17,13 +17,14 @@ import * as W from '../git/worktree.ts';
 import { spawnSync } from 'node:child_process';
 import { ship } from '../git/ship.ts';
 import type { EnvEntry, FixtureEdits, HoldKind } from '../git/ship.ts';
-import { SHIP_SCAN_CAUSE } from './resolver-limits.ts';
+import { RESOLVER_MAX_PER_HOUR, SHIP_SCAN_CAUSE } from './resolver-limits.ts';
 import { git } from '../git/exec.ts';
 import { diffGitMeta, revertGitMeta, snapshotGitMeta } from '../git/meta.ts';
 import { loadEnvEntries } from '../git/envvalues.ts';
 import { fixtureRewriteNote, testOrFixturePath } from '../git/fixture-hold.ts';
 import { pushRemoteOf } from '../config.ts';
-import { completeAutoOwnsPush, effectiveShip } from '../policy/policy.ts';
+import { completeAutoOwnsPush, effectiveRecovery, effectiveShip } from '../policy/policy.ts';
+import * as Rec from './recovery.ts';
 import type { Board, Project, WorkItem } from '../board/index.ts';
 import { BoardError } from '../board/index.ts';
 import { TAINTED_ACTORS } from '../board/types.ts';
@@ -462,6 +463,84 @@ export class Engine {
     }
   }
 
+  /**
+   * Recovery ladder (Complete auto): each wait whose `nextAt` is due gets ONE cheap check: routing state, the repository, the network probe
+   * or a counter. Nothing here starts an agent. Pass ⇒ the card is queued at its stage (S24: the person's restart runs). Fail ⇒ the next
+   * backoff step. Complete auto switched off ⇒ every waiting card parks with its last reason (today's Per settings behaviour).
+   */
+  private async recoveryTick(): Promise<void> {
+    const waiting = this.d.store.list().filter((r) => Rec.waiting(r) && r.recovery && !this.jobs.has(r.key));
+    if (!waiting.length) return;
+    let net: string | undefined;
+    for (const r of waiting) {
+      const cfg = this.d.getConfig();
+      if (!effectiveRecovery(cfg)) {
+        await this.stages.parkFromRecovery(r.key);
+        continue;
+      }
+      const now = this.clock.now();
+      if ((r.pausedUntil ?? 0) > now) continue;
+      const rec = r.recovery!;
+      const verdict = await this.recoveryCheck(r, rec, async () => (net ??= await this.probe.check()));
+      if (verdict.kind === 'restart') {
+        await this.rerunFromHuman(r.key, rec.restart ?? { was: 'paused' }); // S24: the restart a person asked for, after the hour (it resets the ladder)
+        continue;
+      }
+      this.d.store.update(r.key, (x) => {
+        if (!Rec.waiting(x) || !x.recovery) return; // changed meanwhile (a person acted): leave it
+        if (verdict.kind === 'resume') {
+          x.status = 'queued';
+          x.pausedUntil = undefined;
+          x.pauseKind = undefined;
+          x.pauseReason = undefined;
+          if (verdict.repo) x.repo = verdict.repo;
+          x.history.push({ ts: now, text: `Self-recovering: the check passed, continuing with ${x.next}` });
+        } else {
+          x.recovery = Rec.again('ungate' in verdict && verdict.ungate ? Rec.ungate(x.recovery) : x.recovery, now);
+          x.pausedUntil = x.recovery.nextAt;
+        }
+      });
+    }
+    this.changed();
+  }
+
+  /** The cheap check of one wait (no agent, no write). Placeholder classes (A2/A3) never pass. */
+  private async recoveryCheck(r: Run, rec0: Rec.RunRecovery, network: () => Promise<string>): Promise<{ kind: 'resume'; repo?: string } | { kind: 'wait'; ungate?: true } | { kind: 'restart' }> {
+    const now = this.clock.now();
+    let rec = rec0;
+    if (rec.gate === 'resolver_cap') {
+      // the gate runs first: while the resolver's hourly cap is reached nothing else is checked
+      if (this.stages.resolverHourly(now) >= RESOLVER_MAX_PER_HOUR) return { kind: 'wait' };
+      rec = Rec.ungate(rec); // cleared: the stop's own code decides below (a placeholder stays a placeholder)
+    }
+    const wait = rec0.gate ? { kind: 'wait' as const, ungate: true as const } : { kind: 'wait' as const };
+    if (rec.placeholder || rec.class !== 'transient') return wait; // A2/A3 PLACEHOLDER: switch, fresh, secret, tamper and unnamed stops wait here
+    switch (rec.code) {
+      case 'restart_guard':
+        return (r.restartTimes ?? []).filter((t) => now - t < 3_600_000).length < 5 ? { kind: 'restart' } : wait;
+      case 'no_repo': {
+        const item = this.board.item(r.itemId);
+        const repo = item ? this.resolveRepo(this.board.project(item.projectId)) : null;
+        return repo ? { kind: 'resume', repo: repo.name } : wait;
+      }
+      case 'offline_cap':
+        return (await network()) === 'offline' ? wait : { kind: 'resume' };
+      case 'no_route':
+      case 'agent_start':
+      case 'limit_cap': {
+        if (!Rec.resumable(r.next)) return wait;
+        const role = this.roleFor(r);
+        if (!role) return wait;
+        await this.freshHealth().catch(() => undefined);
+        const rt = route({ role, complexity: r.complexity, roles: this.d.getConfig().roles, states: this.routeStates(role), now, label: providerLabel, rule: effectiveLimitRule(this.d.getConfig()) });
+        // a route that is only paused by a limit resumes too: the scheduler then turns it into an ordinary limit pause
+        return rt.ok || rt.kind === 'paused' ? { kind: 'resume' } : wait;
+      }
+      default:
+        return wait;
+    }
+  }
+
   tickSoon(): void {
     if (this.stopped) return;
     setTimeout(() => void this.tick().catch((e) => log.error(`tick failed: ${errMsg(e)}`)), 50).unref();
@@ -521,6 +600,8 @@ export class Engine {
         });
       }
     }
+    // 2c. Recovery ladder: due waits get their cheap check here (never an agent); the scheduler below never starts a waiting card
+    await this.recoveryTick().catch((e) => log.warn(`recovery check failed: ${errMsg(e)}`));
     // 3. claims
     const runKeys = new Set(this.d.store.list().map((r) => r.key));
     for (const item of this.board.items({ parentId: null })) {
@@ -694,7 +775,7 @@ export class Engine {
   }
 
   /** Human move to To do / dashboard Retry. Implements the resume matrix. */
-  private async rerunFromHuman(key: string): Promise<void> {
+  private async rerunFromHuman(key: string, deferred?: { was: Run['status']; origin?: NextStep }): Promise<void> {
     const run0 = this.d.store.get(key);
     if (!run0) return;
     await this.stopJob(key);
@@ -708,8 +789,11 @@ export class Engine {
       await this.stages.toNeedsHuman(key, 'This run was restarted 5 times within an hour, so Conductor is pausing it to protect your quota. Wait a while (or fix the underlying problem), then move it to To do again.', run0.next, undefined, 'restart_guard');
       return;
     }
-    const was = run0.status === 'parked' ? (run0.parkedFrom ?? 'running') : run0.status;
-    const origin: NextStep | undefined = run0.needsHuman?.origin;
+    // `deferred`: a restart the S24 guard held back (Complete auto) is replayed exactly as the person asked for it
+    // a card waiting on the Recovery ladder is retried like the stuck card it replaces (needs_human at the ladder's stage)
+    const waitingAt = Rec.waiting(run0) && run0.recovery ? run0.recovery.origin : undefined;
+    const was = deferred ? deferred.was : waitingAt !== undefined ? 'needs_human' : run0.status === 'parked' ? (run0.parkedFrom ?? 'running') : run0.status;
+    const origin: NextStep | undefined = deferred ? deferred.origin : waitingAt !== undefined ? waitingAt : run0.needsHuman?.origin;
     // needs_human on a later stage retries that stage; everything else re-runs from plan
     // …except for an unverified (untrusted) run that no human has approved in v2: it always re-plans, so approval is asked for first
     const unapproved = run0.untrusted === true && !run0.approvedBy;
@@ -762,6 +846,7 @@ export class Engine {
       r.limitPauses = 0; // B3b: a human restart resets the paused-episode cap, as it resets limitEpisode
       r.limitPausedEpisode = undefined;
       r.pauseKind = undefined;
+      r.recovery = undefined; // a person's restart is the only thing (with a changed description, A3) that resets the Recovery ladder (N3)
       r.moved = undefined;
       if (item) {
         r.title = item.title;
@@ -867,7 +952,7 @@ export class Engine {
     const r = route({ role, complexity: run.complexity, roles: this.d.getConfig().roles, states: statesFor(role), now: this.clock.now(), label: providerLabel, rule: effectiveLimitRule(this.d.getConfig()) });
     return r.ok ? this.d.agents.accountLabel(r.candidates[0]!.id, r.candidates[0]!.account) : null;
   }
-  /** B3c: a limit pause (also records written before M8-3 without a kind, unless they are offline pauses). */
+  /** B3c: a limit pause (also records written before M8-3 without a kind, unless they are offline pauses). A `recovery` wait is never one (C11). */
   private static limitPaused(r: Run): boolean {
     return r.status === 'paused' && (r.pauseKind === 'limit' || (r.pauseKind === undefined && r.pauseReason !== 'offline'));
   }
@@ -908,6 +993,8 @@ export class Engine {
       // account, a reorder or a rule change resumes it at once — §2.3 auto-resume)
       const waitingPause = r.status === 'paused' && !limitPaused && (r.pausedUntil ?? 0) > now;
       if (r.status !== 'queued' && r.status !== 'paused') continue;
+      // Recovery ladder: a waiting card is never started from here. Only `recoveryTick`'s passed check makes it queued again (C11).
+      if (Rec.waiting(r)) continue;
       const blocked = this.blockedByPause(r, statesFor);
       if (blocked) {
         if (r.status !== 'paused') {
@@ -976,7 +1063,7 @@ export class Engine {
           return;
       }
     }
-    await this.stages.toNeedsHuman(key, 'The pipeline made no progress after many iterations — stopping to protect your quota.', this.d.store.get(key)?.next ?? 'none', undefined, 'human_hold');
+    await this.stages.toNeedsHuman(key, 'The pipeline made no progress after many iterations — stopping to protect your quota.', this.d.store.get(key)?.next ?? 'none', undefined, 'human_hold', 'iteration_cap');
   }
 
   private failRun(key: string, e: unknown): void {
@@ -986,7 +1073,7 @@ export class Engine {
     log.error(`${key}: stage crashed: ${msg}`);
     this.emit(key, { agent: 'conductor', stage: 'engine', kind: 'error', text: `Internal error: ${msg}` });
     if (n >= 4) {
-      void this.stages.toNeedsHuman(key, `Conductor hit an internal error four times: ${msg}`, this.d.store.get(key)?.next ?? 'none', undefined, 'human_hold');
+      void this.stages.toNeedsHuman(key, `Conductor hit an internal error four times: ${msg}`, this.d.store.get(key)?.next ?? 'none', undefined, 'human_hold', 'crash_cap');
       return;
     }
     this.d.store.update(key, (r) => {
@@ -1111,7 +1198,15 @@ export class Engine {
   resume(key: string): void {
     const run = this.d.store.get(key);
     if (!run) throw new EngineError('missing', 'Unknown run.');
-    if (run.status === 'paused') {
+    if (Rec.waiting(run)) {
+      // a Recovery-ladder wait: "Resume now" runs the cheap check now (it never starts an agent past a check that fails)
+      this.d.store.update(key, (r) => {
+        if (!Rec.waiting(r) || !r.recovery) return;
+        r.recovery = { ...r.recovery, nextAt: this.clock.now() };
+        r.pausedUntil = r.recovery.nextAt;
+        r.history.push({ ts: this.clock.now(), text: 'Checking again now (requested by you)' });
+      });
+    } else if (run.status === 'paused') {
       // M8-3: clear ONLY the pauses of the accounts this run's role may use (chain tools + its complexity pick), never everyone's
       const role = this.roleFor(run);
       const cfg = this.d.getConfig();

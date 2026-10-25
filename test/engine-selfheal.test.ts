@@ -1,6 +1,7 @@
 // Complete auto self-heal: an empty builder attempt is re-run once; a second empty attempt parks. Per settings never heals.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { recovering } from './helpers/recovery.ts';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeHarness, type Harness } from './helpers/harness.ts';
@@ -44,15 +45,15 @@ test('C4 single task: one empty attempt is re-run with a static note, then conti
   }
 });
 
-test('C4 single task: two empty attempts park with the usual reason', async () => {
+test('C4 single task: two empty attempts park with the usual reason (A1: Complete auto waits on the Recovery ladder instead of parking)', async () => {
   const h = await harness('complete-auto');
   try {
     h.scenario({ cursor: { '*': { build: [{ files: {} }, { files: {} }, writes('never.mjs')] } } });
     const key = h.issue('Empty twice');
     await h.settle();
     const r = h.run(key);
-    assert.equal(r.status, 'needs_human');
-    assert.match(r.needsHuman?.reason ?? '', /without changing any files/);
+    recovering(r);
+    assert.match(r.recovery?.reason ?? '', /without changing any files/);
     assert.equal(builds(h).length, 2);
   } finally {
     await h.cleanup();
@@ -96,14 +97,14 @@ test('C4 graph: an empty attempt on a task is re-run once through retryOrFail, t
   }
 });
 
-test('C4 graph: a second empty attempt on the same task fails it (per task, not per card)', async () => {
+test('C4 graph: a second empty attempt on the same task fails it (per task, not per card) (A1: Complete auto waits on the Recovery ladder instead of parking)', async () => {
   const h = await harness('complete-auto');
   try {
     const key = await graphRun(h, [{ files: {} }, { files: {} }, writes('t2.mjs')]);
     const r = h.run(key);
     assert.equal(r.graph!.items[0]!.state, 'failed');
     assert.equal(r.graph!.items[0]!.emptyRetries, 1);
-    assert.equal(r.status, 'needs_human');
+    recovering(r);
     assert.equal(builds(h).length, 2, 'T1 twice, nothing after it');
   } finally {
     await h.cleanup();
@@ -170,7 +171,7 @@ test('C2: a build whose only change is out of scope reverts to nothing and takes
   }
 });
 
-test('C2: the second occurrence in the same run parks (graph: second task)', async () => {
+test('C2: the second occurrence in the same run parks (graph: second task) (A1: Complete auto waits on the Recovery ladder instead of parking)', async () => {
   const h = await harness('complete-auto');
   try {
     const plan = graphPlan([item('T1', { files: ['t1.mjs'], criteria: ['AC1'] }), item('T2', { files: ['t2.mjs'], criteria: ['AC2'], dependsOn: ['T1'] })]);
@@ -182,9 +183,9 @@ test('C2: the second occurrence in the same run parks (graph: second task)', asy
     await h.settle();
     const r = h.run(key);
     assert.equal(r.scopeRevertsUsed, 1);
-    assert.equal(r.status, 'needs_human');
-    assert.match(r.needsHuman?.reason ?? '', /protected files/);
-    assert.match(r.needsHuman?.reason ?? '', /\.vscode\/tasks\.json/);
+    recovering(r);
+    assert.match(r.recovery?.reason ?? '', /protected files/);
+    assert.match(r.recovery?.reason ?? '', /\.vscode\/tasks\.json/);
     assert.equal(r.graph!.items[0]!.state, 'done');
   } finally {
     await h.cleanup();
@@ -242,7 +243,7 @@ test('C2 (Rev 2): a protected file the plan itself lists is undone in Complete a
   }
 });
 
-test('C2: a fast-path plan keeps parking', async () => {
+test('C2: a fast-path plan keeps parking (A1: Complete auto waits on the Recovery ladder instead of parking)', async () => {
   const h = await makeHarness({ gates: false, config: (c) => void (c.pipeline.runMode = 'complete-auto') });
   try {
     const change = { kind: 'change', answer: 'I would do it.', change: { title: 'T', description: 'D', files: ['feature-eng-1.mjs'], complexity: 'S' }, citations: [] };
@@ -257,7 +258,7 @@ test('C2: a fast-path plan keeps parking', async () => {
     await h.settle();
     const r = h.run(key);
     assert.equal(r.fastPath, true);
-    assert.equal(r.status, 'needs_human');
+    recovering(r);
     assert.equal(r.scopeRevertsUsed, undefined);
   } finally {
     await h.cleanup();

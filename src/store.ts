@@ -14,12 +14,12 @@ import { paths } from './paths.ts';
 import { atomicWriteFile, deepClone } from './util.ts';
 import { NewerVersionError } from './schema/errors.ts';
 import { assertNotNewer, quarantine, type VersionSpec } from './schema/version.ts';
-import { migrateRunV1ToV2, migrateRunV2ToV3 } from './schema/run-migrations.ts';
+import { migrateRunV1ToV2, migrateRunV2ToV3, migrateRunV3ToV4, normalizeRunRecovery } from './schema/run-migrations.ts';
 import { backupPaths } from './schema/backup.ts';
 import { logger } from './log.ts';
 
 /** Version of the run.json shape this build reads and writes. (Shape-changing migrations are registered with the code that consumes them — M1b.) */
-export const RUN_SCHEMA_VERSION = 3;
+export const RUN_SCHEMA_VERSION = 4;
 const RUN_SPEC: VersionSpec = { kind: 'run record', field: 'schemaVersion', current: RUN_SCHEMA_VERSION, assumeWhenMissing: 1 };
 const log = logger('store');
 
@@ -132,6 +132,8 @@ export class RunStore {
     let m = raw;
     if (v < 2) m = migrateRunV1ToV2(m);
     if (v < 3) m = migrateRunV2ToV3(m);
+    if (v < 4) m = migrateRunV3ToV4(m);
+    else m = normalizeRunRecovery(m);
     return m as Run;
   }
 

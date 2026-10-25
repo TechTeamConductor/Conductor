@@ -1,3 +1,5 @@
+import { sanitizeRecovery } from '../pipeline/recovery.ts';
+
 /**
  * run.json v1 → v2 (M1b). v1 runs were bound to a Linear issue; v2 runs are bound to a board card.
  *  - Linear-only fields move under `legacy` (kept verbatim, never interpreted);
@@ -41,4 +43,28 @@ export function migrateRunV2ToV3(raw: any): any {
   if (rest.guardSha === undefined && typeof cursorGuardSha === 'string') out.guardSha = cursorGuardSha;
   if (typeof rest.guardEnvOnly !== 'boolean') out.guardEnvOnly = typeof noPushEnvOnly === 'boolean' ? noPushEnvOnly : true;
   return out;
+}
+
+/**
+ * run.json v3 → v4 (no-human-stops A1). Adds the Recovery ladder's `recovery` field. A v3 record has none; one that does (hand-edited) is
+ * sanitised: a damaged value is dropped, never trusted. A run left `paused` with pauseKind `recovery` but no usable record keeps its pause
+ * and gets a placeholder record due at its `pausedUntil`, so the scheduler still never starts it before a check.
+ */
+export function migrateRunV3ToV4(raw: any): any {
+  const out: any = { ...(raw ?? {}), schemaVersion: 4 };
+  return normalizeRunRecovery(out);
+}
+
+/** Applied on every load (any version): `recovery` is engine state, so a damaged one is dropped or rebuilt as a placeholder wait. */
+export function normalizeRunRecovery(run: any): any {
+  if (!run || typeof run !== 'object') return run;
+  const rec = sanitizeRecovery(run.recovery);
+  if (rec) run.recovery = rec;
+  else delete run.recovery;
+  if (run.status === 'paused' && run.pauseKind === 'recovery' && !rec) {
+    const at = typeof run.pausedUntil === 'number' && Number.isFinite(run.pausedUntil) ? run.pausedUntil : 0;
+    run.recovery = sanitizeRecovery({ code: 'unclassified', attempts: 1, nextAt: at, origin: run.next });
+    run.pausedUntil = at;
+  }
+  return run;
 }

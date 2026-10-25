@@ -82,6 +82,12 @@ export function effectiveResolve(cfg: Config, run?: { resolverUsed?: number }): 
   return isCompleteAuto(cfg) && (run?.resolverUsed ?? 0) < RESOLVER_MAX_PER_CARD;
 }
 
+/**
+ * Recovery ladder (no-human-stops): in Complete auto no stop parks at `needs_human`; the card waits on `run.recovery` instead. Per settings
+ * parks as before. Callers never name the mode (same pattern as `effectiveHeal`).
+ */
+export const effectiveRecovery = (cfg: Config): boolean => isCompleteAuto(cfg);
+
 export interface ApprovalInput {
   plan: Plan;
   policy: Policy;

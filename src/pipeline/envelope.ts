@@ -176,9 +176,9 @@ export async function runBuild(i: BuildInput): Promise<BuildOutcome> {
   }
   i.onResult(res!);
   if (tampered.length) return { kind: 'held', reason: `The builder changed git settings/hooks (${tampered.slice(0, 4).join(', ')}). Conductor restored them; review the worktree before continuing.` };
-  if (!res!.ok) return { kind: 'failed', res: res!, provider: provider.id };
 
-  // 5 — the provider's guard must be intact (fail closed on a throw)
+  // 5 — the provider's guard must be intact (fail closed on a throw). Checked on a FAILED result too (Security A1-1): a builder that tampers
+  // with the guard and then reports a start failure is held as a tamper, never classed by its error kind.
   if (b.guard) {
     let chk: { ok: boolean; detail: string };
     try {
@@ -188,6 +188,7 @@ export async function runBuild(i: BuildInput): Promise<BuildOutcome> {
     }
     if (!chk.ok) return { kind: 'held', reason: `The builder tampered with the no-push guard (${chk.detail}). Review the worktree before continuing.` };
   }
+  if (!res!.ok) return { kind: 'failed', res: res!, provider: provider.id };
 
   // 6 — Conductor commits (secret + scope guard), never the builder
   const committed = await W.commitAll({ worktree: i.worktree, message: `${i.subject}\n\nBuilt by Conductor (${label}). Plan rev ${i.rev}.${i.trailer ? `\n${i.trailer.replace(/[\r\n]+/g, ' ')}` : ''}`, secrets: i.secrets, ...(i.deferFixtureShapes ? { deferFixtureShapes: true } : {}) });

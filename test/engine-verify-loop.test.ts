@@ -1,6 +1,7 @@
 // R2-7: verify -> building. A `fail` verdict with only unverifiable criteria / minor findings loops to Building with stable bug fingerprints.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { recovering } from './helpers/recovery.ts';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeHarness } from './helpers/harness.ts';
@@ -92,7 +93,7 @@ test('no gates: the result stays visibly unverified', async () => {
   }
 });
 
-test('empty diff at verify goes back to Building once (Complete auto), then stuck', async () => {
+test('empty diff at verify goes back to Building once (Complete auto), then stuck (A1: Complete auto waits on the Recovery ladder instead of parking)', async () => {
   const h = await makeHarness({ gates: false, config: (c) => void (c.pipeline.runMode = 'complete-auto') });
   try {
     const calls = () => h.calls().filter((c) => c.who === 'cursor' && c.stage === 'build').length;
@@ -101,7 +102,7 @@ test('empty diff at verify goes back to Building once (Complete auto), then stuc
     const key = h.issue('Nothing');
     await h.settle();
     const run = h.run(key);
-    assert.equal(run.status, 'needs_human');
+    recovering(run);
     assert.ok((run.emptyRetries ?? 0) <= 1);
     assert.ok(calls() <= 2);
   } finally {

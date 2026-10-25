@@ -318,7 +318,7 @@ test('M-1: the first write of an older run.json copies the original aside (once)
   const made = list();
   assert.equal(made.length, before + 1, 'exactly one backup');
   const saved = JSON.parse(readFileSync(join(root, 'UP-1', 'run.json'), 'utf8'));
-  assert.equal(saved.schemaVersion, 3);
+  assert.equal(saved.schemaVersion, 4); // no-human-stops A1: run records are v4 (the Recovery ladder's `recovery` field)
   const orig = JSON.parse(readFileSync(join(bk, made[made.length - 1]!, 'run.json'), 'utf8').toString());
   assert.equal(orig.schemaVersion, 2, 'the backup holds the ORIGINAL (v2) record');
   assert.equal(orig.cursorGuardSha, 'abc');

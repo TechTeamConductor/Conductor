@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeHarness, type Harness } from './helpers/harness.ts';
 import { comments } from './helpers/util.ts';
+import { recovering } from './helpers/recovery.ts';
 import { graphPlan, item, writes } from './helpers/graphs.ts';
 import { RESOLVER_SCHEMA } from '../src/pipeline/schemas.ts';
 import { validateSchema } from '../src/agents/json.ts';
@@ -47,25 +48,24 @@ test('verify loop limit: the resolver extends the loop budget once, the card fin
   }
 });
 
-test('resolver -> toNeedsHuman -> resolver with a stub that always retries: it stops at the round rule and the card parks with the analysis', async () => {
+test('resolver -> toNeedsHuman -> resolver with a stub that always retries: it stops at the round rule and the card waits on the Recovery ladder (A1: no park in Complete auto)', async () => {
   const h = await harness();
   try {
     h.scenario({ claude: { '*': { verify: [{ json: minor }], resolver: [reply({ action: 'retry_stage', origin: 'verify' })] } } });
     const key = h.issue('Style thing');
     await h.settle();
     const run = h.run(key);
-    assert.equal(run.status, 'needs_human');
-    assert.equal(run.needsHuman?.origin, 'verify');
+    assert.equal(recovering(run).origin, 'verify');
     assert.equal(resolverCalls(h).length, 1, 'one invocation for (loop_limit, verify); the re-entry is refused');
     assert.equal(run.resolverUsed, 1);
     assert.equal(run.resolverActive, undefined);
-    assert.equal((await stuckComments(h, key)).length, 1, 'a person is told once, when it really is stuck');
+    assert.equal((await stuckComments(h, key)).length, 0, 'Complete auto: no "needs you" card, the ladder takes over');
   } finally {
     await h.cleanup();
   }
 });
 
-test('a resolver that always fails (garbage replies, model errors): parks as before, bounded, with no marker left behind', async () => {
+test('a resolver that always fails (garbage replies, model errors): bounded, no marker left behind, and the card waits on the Recovery ladder (A1)', async () => {
   for (const step of [{ raw: { note: 'not an action' } }, { error: 'boom' }, { raw: { analysis: 'x', action: 'push_to_main' } }]) {
     const h = await harness();
     try {
@@ -73,27 +73,27 @@ test('a resolver that always fails (garbage replies, model errors): parks as bef
       const key = h.issue('Style thing');
       await h.settle();
       const run = h.run(key);
-      assert.equal(run.status, 'needs_human', JSON.stringify(step));
+      recovering(run, undefined, JSON.stringify(step));
       assert.equal(run.resolverActive, undefined);
       assert.equal(run.resolverUsed, 1);
       assert.ok(resolverCalls(h).length <= 3, 'the call itself retries at most a couple of times');
       assert.equal(run.pushedAt, undefined);
-      assert.equal((await stuckComments(h, key)).length, 1);
+      assert.equal((await stuckComments(h, key)).length, 0);
     } finally {
       await h.cleanup();
     }
   }
 });
 
-test('a give_up parks the card with the resolver analysis on the stuck comment', async () => {
+test('a give_up sends the card to the Recovery ladder (A1); the resolver analysis stays in the history, never a stuck comment', async () => {
   const h = await harness();
   try {
     h.scenario({ claude: { '*': { verify: [{ json: minor }], resolver: [reply({ action: 'give_up', reason: 'needs a person', analysis: 'The verifier keeps wanting a rename that conflicts with the plan.' })] } } });
     const key = h.issue('Style thing');
     await h.settle();
-    assert.equal(h.run(key).status, 'needs_human');
-    const [c] = await stuckComments(h, key);
-    assert.match(c!, /Resolver analysis:\*\* The verifier keeps wanting a rename/);
+    recovering(h.run(key));
+    assert.deepEqual(await stuckComments(h, key), []);
+    assert.ok(h.run(key).history.some((l) => /^Resolver gave up: needs a person/.test(l.text)));
   } finally {
     await h.cleanup();
   }
@@ -159,7 +159,7 @@ test('an empty build (stage `nothing` path): the resolver can send the builder b
   }
 });
 
-test('non-resolvable stops (restart guard, no repository) skip the resolver and park', async () => {
+test('non-resolvable stops (restart guard, no repository) skip the resolver; in Complete auto they wait on the ladder (A1)', async () => {
   const h = await harness();
   try {
     h.scenario({ claude: { '*': { resolver: [reply({ action: 'retry_stage', origin: 'build' })] } } });
@@ -169,7 +169,9 @@ test('non-resolvable stops (restart guard, no repository) skip the resolver and 
     const stages = (h.engine as any).stages;
     h.store.update(key, (r) => void ((r.status = 'running'), (r.restartTimes = [Date.now(), Date.now(), Date.now(), Date.now(), Date.now()])));
     await stages.toNeedsHuman(key, 'This run was restarted 5 times within an hour, so Conductor is pausing it.', 'build', undefined, 'restart_guard');
-    assert.equal(h.run(key).status, 'needs_human');
+    const rec = recovering(h.run(key), 'restart_guard');
+    assert.equal(rec.nextAt - rec.since, 60 * 60_000, 'S24: a fixed 60-minute wait');
+    assert.equal(h.run(key).restartTimes!.length, 5, 'the wait never adds to restartTimes');
     assert.equal(h.run(key).resolverUsed, undefined);
     assert.equal(resolverCalls(h).length, 0);
   } finally {
@@ -198,7 +200,7 @@ test('a person-parked run is never touched by the resolver', async () => {
   }
 });
 
-test('crash recovery: a run found with the resolver marker a SECOND time is treated as stuck; the marker is cleared and the resolver does not run again', async () => {
+test('crash recovery: a run found with the resolver marker a SECOND time goes to the Recovery ladder (A1, S28); the marker is cleared and the resolver does not run again', async () => {
   const h = await harness();
   try {
     h.scenario({ claude: { '*': { resolver: [reply({ action: 'retry_stage', origin: 'build' })] } } });
@@ -213,14 +215,14 @@ test('crash recovery: a run found with the resolver marker a SECOND time is trea
     });
     h.engine.recover();
     const run = h.run(key);
-    assert.equal(run.status, 'needs_human', 'parked synchronously, before any tick can re-queue it');
+    const rec = recovering(run, 'resolver_crash', 'on the ladder synchronously, before any tick can re-queue it');
     assert.equal(run.resolverActive, undefined);
     assert.equal(run.resolverUsed, 1, 'the counter was already spent');
-    assert.equal(run.needsHuman?.origin, 'build');
+    assert.equal(rec.origin, 'build');
     await h.settle();
-    assert.equal(h.run(key).status, 'needs_human');
+    recovering(h.run(key), 'resolver_crash');
     assert.equal(resolverCalls(h).length, 0);
-    assert.equal((await stuckComments(h, key)).length, 1);
+    assert.equal((await stuckComments(h, key)).length, 0);
   } finally {
     await h.cleanup();
   }
@@ -232,11 +234,12 @@ test('a human restart gives the card a fresh resolver budget (give_up is termina
     h.scenario({ claude: { '*': { verify: [{ json: minor }], resolver: [reply({ action: 'give_up', reason: 'x' })] } } });
     const key = h.issue('Style thing');
     await h.settle();
-    assert.equal(h.run(key).status, 'needs_human');
+    recovering(h.run(key));
     assert.equal(h.run(key).resolverUsed, 1);
     await h.engine.retry(key);
     assert.equal(h.run(key).resolverUsed, 0);
     assert.equal(h.run(key).resolverRounds, undefined);
+    assert.equal(h.run(key).recovery, undefined, 'a person\'s Retry resets the Recovery ladder');
   } finally {
     await h.cleanup();
   }

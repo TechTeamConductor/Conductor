@@ -5,6 +5,7 @@
 //   T10 + C4 (description changed), item 8 (resolver crash re-queue)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { recovering } from './helpers/recovery.ts';
 import { existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { git, makeHarness, TestClock, type Harness } from './helpers/harness.ts';
@@ -217,7 +218,7 @@ test('T3: a person\'s individually approved plan in Complete auto that lists .gi
   }
 });
 
-test('T4: graph live build and graph self-commit with a .techteam/ file pass; a self-committed .github file holds', async () => {
+test('T4: graph live build and graph self-commit with a .techteam/ file pass; a self-committed .github file holds (A1: Complete auto waits on the Recovery ladder instead of parking)', async () => {
   const h = await harness('complete-auto');
   try {
     const plan = graphPlan([item('T1', { files: ['.techteam/a.md'], criteria: ['AC1'] }), item('T2', { dependsOn: ['T1'], files: ['.techteam/b.md'], criteria: ['AC2'] })]);
@@ -238,14 +239,14 @@ test('T4: graph live build and graph self-commit with a .techteam/ file pass; a 
     const key = g.issue('Graph CI');
     await g.settle();
     const r = g.run(key);
-    assert.equal(r.status, 'needs_human');
-    assert.match(r.needsHuman!.reason, /protected files even though the plan listed them: \.github\/workflows\/x\.yml/, 'a builder-made commit has no heal: it holds (documented)');
+    recovering(r);
+    assert.match(r.recovery!.reason, /protected files even though the plan listed them: \.github\/workflows\/x\.yml/, 'a builder-made commit has no heal: it holds (documented)');
   } finally {
     await g.cleanup();
   }
 });
 
-test('T4: crash-adopt with a .techteam/ file passes; with a .github file it holds', async () => {
+test('T4: crash-adopt with a .techteam/ file passes; with a .github file it holds (A1: Complete auto waits on the Recovery ladder instead of parking)', async () => {
   for (const [file, ok] of [['.techteam/notes.md', true], [WF, false]] as const) {
     const h = await harness('complete-auto');
     try {
@@ -265,8 +266,8 @@ test('T4: crash-adopt with a .techteam/ file passes; with a .github file it hold
         assert.equal(r.status, 'ready', r.needsHuman?.reason);
         assert.ok(lines(h, key).some((l) => /Found a finished build|Verified/.test(l)) || r.commitSha === git(h.repoDir, 'rev-parse', 'HEAD'));
       } else {
-        assert.equal(r.status, 'needs_human');
-        assert.match(r.needsHuman!.reason, /protected files even though the plan listed them: \.github\/workflows\/x\.yml/);
+        recovering(r);
+        assert.match(r.recovery!.reason, /protected files even though the plan listed them: \.github\/workflows\/x\.yml/);
       }
     } finally {
       await h.cleanup();
@@ -274,7 +275,7 @@ test('T4: crash-adopt with a .techteam/ file passes; with a .github file it hold
   }
 });
 
-test('T5: the once-per-run scope heal is spent, so the second listed-protected violation holds', async () => {
+test('T5: the once-per-run scope heal is spent, so the second listed-protected violation holds (A1: Complete auto waits on the Recovery ladder instead of parking)', async () => {
   const h = await harness('complete-auto');
   try {
     const fail = { verdict: 'fail', summary: 'One problem.', bugs: [{ title: 'Fix the value', severity: 'major', file: FEATURE, evidence: 'wrong' }] };
@@ -285,9 +286,9 @@ test('T5: the once-per-run scope heal is spent, so the second listed-protected v
     const key = h.issue('CI twice');
     await h.settle();
     const r = h.run(key);
-    assert.equal(r.status, 'needs_human');
+    recovering(r);
     assert.equal(r.scopeRevertsUsed, 1);
-    assert.match(r.needsHuman!.reason, /protected files even though the plan listed them: \.github\/workflows\/x\.yml/);
+    assert.match(r.recovery!.reason, /protected files even though the plan listed them: \.github\/workflows\/x\.yml/);
   } finally {
     await h.cleanup();
   }
@@ -312,7 +313,7 @@ test('T6: at the run limit the REAL resolver call runs, extend_budget{runs} appl
   }
 });
 
-test('T6: the resolver call at the run limit is bounded by RESOLVER_MAX_AGENT_RUNS, and a model that never answers parks the card', async () => {
+test('T6: the resolver call at the run limit is bounded by RESOLVER_MAX_AGENT_RUNS, and a model that never answers parks the card (A1: Complete auto waits on the Recovery ladder instead of parking)', async () => {
   const h = await harness('complete-auto', { config: (c) => void (c.pipeline.maxAgentRunsPerIssue = 2) });
   try {
     h.scenario({ claude: { '*': { resolver: [{ raw: { note: 'not an action' } }] } } });
@@ -321,7 +322,7 @@ test('T6: the resolver call at the run limit is bounded by RESOLVER_MAX_AGENT_RU
     const key = h.issue('Tight budget');
     await h.settle();
     const r = h.run(key);
-    assert.equal(r.status, 'needs_human');
+    recovering(r);
     assert.equal(resolverCalls(h).length, 1, 'the corrective second attempt is refused by the resolver quota');
     assert.equal(r.agentRuns, 3, 'limit + 1');
     assert.equal(r.resolverExtended, undefined);
@@ -522,7 +523,7 @@ test('T10 / C4: a description change before anything is built re-plans once with
   }
 });
 
-test('T10 / C4: a second change holds; a change after something was built (verify) holds; a deleted card holds', async () => {
+test('T10 / C4: a second change holds; a change after something was built (verify) holds; a deleted card holds (A1: Complete auto waits on the Recovery ladder instead of parking)', async () => {
   const h = await harness('complete-auto');
   try {
     let edits = 0;
@@ -535,9 +536,9 @@ test('T10 / C4: a second change holds; a change after something was built (verif
     const key = h.issue('Edited twice');
     await h.settle();
     assert.equal(edits, 2);
-    assert.equal(h.run(key).status, 'needs_human');
+    recovering(h.run(key));
     assert.equal(h.run(key).integrityReplans, 1);
-    assert.match(h.run(key).needsHuman!.reason, /description changed/);
+    assert.match(h.run(key).recovery!.reason, /description changed/);
   } finally {
     await h.cleanup();
   }
@@ -553,7 +554,7 @@ test('T10 / C4: a second change holds; a change after something was built (verif
     const key = v.issue('Edited after build');
     await v.settle();
     assert.ok(edited);
-    assert.equal(v.run(key).status, 'needs_human');
+    recovering(v.run(key));
     assert.equal(v.run(key).integrityReplans, undefined, 'something was built: no automatic re-plan');
   } finally {
     await v.cleanup();
@@ -564,8 +565,8 @@ test('T10 / C4: a second change holds; a change after something was built (verif
     await d.settle();
     d.store.update(key, (r) => { r.status = 'running'; r.next = 'build'; r.commitSha = undefined; r.itemId = 'missing-card-id'; });
     await (d.engine as any).stages.build(key);
-    assert.equal(d.run(key).status, 'needs_human');
-    assert.match(d.run(key).needsHuman!.reason, /no longer exists/);
+    recovering(d.run(key));
+    assert.match(d.run(key).recovery!.reason, /no longer exists/);
     assert.equal(d.run(key).integrityReplans, undefined);
   } finally {
     await d.cleanup();
