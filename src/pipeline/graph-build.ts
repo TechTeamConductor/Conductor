@@ -73,7 +73,7 @@ export interface GraphHost {
   /** `exemptPaths` for this run, with the notes-folder exemption asked when the scope check runs. */
   exemption(key: string, plan: Plan): Exemption;
   /** `mergeOntoCurrent` that also records the commits it lands (Ship's Conductor-recorded set). */
-  land(key: string, repoPath: string, sha: string, base: string): Promise<Awaited<ReturnType<typeof W.mergeOntoCurrent>>>;
+  land(key: string, repoPath: string, sha: string, base: string, folder: string): Promise<Awaited<ReturnType<typeof W.mergeOntoCurrent>>>;
   /** C-2: give the builder's own commits in this run's folder (`base..head`) the run's key and marker before landing. */
   markOwn(key: string, cwd: string, base: string, head: string): Promise<string>;
   /**
@@ -682,7 +682,7 @@ export class GraphBuilder {
       const lower = [...peers.keys()].filter((i) => (Number(i.replace(/\D/g, '')) || 0) < n);
       await Promise.all(lower.map((i) => peers.get(i)!));
     }
-    const landed = await h.land(key, repo.path, sha, scopeSince ?? ''); // C-2: only this item's own commits from its folder's base
+    const landed = await h.land(key, repo.path, sha, scopeSince ?? '', dir); // C-2: only this item's own commits from its folder's base
     if (!landed.ok) {
       let kept = '';
       try {

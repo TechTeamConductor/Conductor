@@ -478,6 +478,15 @@ export class Api {
     }
   }
 
+  /** FS-1: the tool-ban and quarantine view, field by field (an allow-list), names redacted like other GETs. */
+  private toolBansView(): { bans: unknown[]; quarantines: unknown[] } {
+    const name = (x: string): string => truncate(redact(String(x), []), 200);
+    return {
+      bans: this.d.engine.toolBans().map((b) => ({ repo: name(b.repo), provider: b.provider, tampers: b.tampers, banned: b.banned, bannedAt: b.bannedAt, lastAt: b.lastAt, kinds: [...b.kinds] })),
+      quarantines: this.d.engine.quarantines().map((x) => ({ repo: name(x.repo), since: x.since, provider: x.provider, code: x.code, key: name(x.key) })),
+    };
+  }
+
   private async route(method: string, path: string, q: URLSearchParams, body: any): Promise<ApiResult> {
     let m: RegExpExecArray | null;
     // ───────── M8-3 accounts (strict, CSRF, loopback — the same handlers as the control socket, S11) ─────────
@@ -519,6 +528,9 @@ export class Api {
       if ((m = /^\/api\/runs\/([^/]+)\/log$/.exec(path))) {
         return { json: this.runLog(safeDecode(m[1]!), Number(q.get('after') ?? 0), Number(q.get('limit') ?? 500)) };
       }
+      // D5 tool bans (follow-up F1: it sat after this block's 404 and could not be reached). FS-1: only what the dashboard needs, by
+      // allow-list: never a quarantine fingerprint, git settings or hooks, a repository path or the ban file path; names redacted.
+      if (path === '/api/tool-bans') return { json: this.toolBansView() };
       throw new ApiFail(404, 'not_found', 'No such endpoint.');
     }
 
@@ -738,7 +750,6 @@ export class Api {
     }
 
     // D5 tool bans: a person's view and lift (strict body; the same loopback, Host/Origin and CSRF checks as every mutation)
-    if (method === 'GET' && path === '/api/tool-bans') return { json: { bans: this.d.engine.toolBans(), quarantines: this.d.engine.quarantines() } };
     if (method === 'POST' && path === '/api/tool-bans/lift') {
       if (!body || typeof body !== 'object' || Object.keys(body).some((k) => k !== 'repo' && k !== 'provider') || typeof body.repo !== 'string' || typeof body.provider !== 'string') {
         throw new ApiFail(400, 'bad_request', 'Send {"repo": "<repository name>", "provider": "<tool id>"}.');

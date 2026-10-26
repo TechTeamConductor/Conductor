@@ -1,5 +1,5 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { rm } from 'node:fs/promises';
 import { FINDING, scanTextHit } from '../git/branchscan.ts';
 import { foldRange, hitLines, ownFindings, planFor, protectedCommit } from './strip.ts';
@@ -131,7 +131,7 @@ export class Stages {
       runsLimit: (r) => this.runsLimit(r),
       scopeRevertHook: (k, listed) => this.scopeRevertHook(k, listed),
       exemption: (k, plan) => this.exemption(k, plan),
-      land: (k, repoPath, sha, base) => this.land(k, repoPath, sha, base),
+      land: (k, repoPath, sha, base, folder) => this.land(k, repoPath, sha, base, folder),
       markOwn: (k, cwd, base, head) => this.markOwn(k, cwd, base, head),
       callAnalysis: async (k, prompt, role, label) => {
         const called = await this.callReadOnly(k, 'plan', prompt, ITEM_NOTE_SCHEMA, this.run(k).worktree, (j) => validateSchema(ITEM_NOTE_SCHEMA, j), { role, label, defer: true });
@@ -239,11 +239,11 @@ export class Stages {
    * N14: when it does not land, the person's checkout (branch, HEAD, index and status) is compared with what it was before;
    * `checkoutChanged` reports a difference. Conductor never repairs the checkout itself.
    */
-  async land(key: string, repoPath: string, sha: string, from: string | { vetted: readonly string[] }): Promise<Awaited<ReturnType<typeof W.mergeOntoCurrent>> & { checkoutChanged?: boolean }> {
+  async land(key: string, repoPath: string, sha: string, from: string | { vetted: readonly string[] }, folder = ''): Promise<Awaited<ReturnType<typeof W.mergeOntoCurrent>> & { checkoutChanged?: boolean }> {
     // Security C-2: this build's commits are ONLY those from the base its build folder was opened at (never `--not HEAD`: the person may have
     // reset or amended their branch meanwhile), and only when every one passes the ownership rule. `mergeOntoCurrent` then fast-forwards only
     // over these, else puts only these on top. A commit the person reset away is never put back, recorded, pushed or re-keyed.
-    const own = await this.ownCommits(key, repoPath, sha, from);
+    const own = await this.ownCommits(key, repoPath, sha, from, folder);
     const oldHead = (await gitOk(repoPath, ['rev-parse', 'HEAD']).catch(() => '')).trim();
     const before = await this.checkoutProbe(repoPath);
     const landed = await W.mergeOntoCurrent(repoPath, sha, { own });
@@ -257,10 +257,10 @@ export class Stages {
   }
 
   /** C-1/C-2: the commits of `sha` that are this build's own: from its build folder's base and all passing `conductorMade`, or a vetted list. */
-  private async ownCommits(key: string, repoPath: string, sha: string, from: string | { vetted: readonly string[] }): Promise<string[]> {
+  private async ownCommits(key: string, repoPath: string, sha: string, from: string | { vetted: readonly string[] }, folder: string): Promise<string[]> {
     if (typeof from !== 'string') return [...from.vetted];
     const run = this.run(key);
-    if (!/^[0-9a-f]{40}$/.test(from) || !(await this.conductorMade(repoPath, from, sha, run.rev, run.key))) return [];
+    if (!/^[0-9a-f]{40}$/.test(from) || !(await this.conductorMade(repoPath, from, sha, run.rev, run.key, folder))) return [];
     return (await gitOk(repoPath, ['rev-list', '--max-count=200', sha, '--not', from]).catch(() => '')).split('\n').map((x) => x.trim()).filter((x) => /^[0-9a-f]{40}$/.test(x));
   }
 
@@ -280,6 +280,8 @@ export class Stages {
     const range = rows.map((r) => r[0]!);
     const personHead = (await gitOk(run.worktree, ['rev-parse', 'HEAD']).catch(() => '')).trim();
     if (await protectedCommit(cwd, range, personHead)) return head;
+    if (await this.outsideBase(cwd, base, head)) return head; // FS-4: only commits built on this folder's own base
+    if (await this.reachableElsewhere(cwd, base, head, cwd, run.key)) return head; // follow-up F2: another build folder's or a v2 ref's commit
     const others = new Set<string>();
     for (const r of this.c.store.list()) {
       if (r.key === run.key) continue;
@@ -312,6 +314,126 @@ export class Stages {
     return parent;
   }
 
+  /** Follow-up F2: the tips every other folder and v2 ref holds (see `reachableElsewhere`), or null when any part cannot be read (refuse). */
+  private async heldTips(cwd: string, ownFolder: string, key: string, real: (p: string) => string): Promise<Set<string> | null> {
+    const tips = new Set<string>();
+    const wl = await git(cwd, ['worktree', 'list', '--porcelain']);
+    if (wl.code !== 0 || !wl.stdout.trim()) return null;
+    const blocks = wl.stdout.split('\n\n').map((b) => b.split('\n').filter(Boolean)).filter((b) => b.length);
+    const main = real((blocks[0]?.find((l) => l.startsWith('worktree ')) ?? '').slice('worktree '.length));
+    if (!main) return null;
+    const skip = new Set([real(ownFolder), main].filter(Boolean));
+    const registered = new Set<string>();
+    for (const b of blocks) {
+      const path = real((b.find((l) => l.startsWith('worktree ')) ?? '').slice('worktree '.length));
+      if (!path) return null;
+      registered.add(path);
+      if (skip.has(path) || b.includes('bare')) continue;
+      const head = (b.find((l) => l.startsWith('HEAD ')) ?? '').slice('HEAD '.length).trim();
+      if (!/^[0-9a-f]{40}$/.test(head) || /^0{40}$/.test(head)) return null; // registered, HEAD unreadable (git shows zeros): fail closed
+      tips.add(head);
+    }
+    // the engine's own records of every folder in this repository (never a path an agent chose), the start commits of task folders
+    const cfgRepos = this.c.cfg().repos.filter((r) => real(r.path) === main);
+    for (const repo of cfgRepos) {
+      for (const r of this.c.store.list()) {
+        if (r.repo !== repo.name) continue;
+        const folders = [this.buildPath(r, repo, 'build'), ...(r.graph?.items ?? []).map((it) => this.buildPath(r, repo, it.id)), ...(r.keptBuildFolders ?? []), ...(r.unlanded ? [r.unlanded.folder] : [])];
+        for (const f of folders) {
+          const rp = real(f);
+          if (!f || skip.has(rp) || registered.has(rp) || !existsSync(f)) continue; // a registered folder was read above; a gone one protects nothing
+          const head = (await git(f, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'])).stdout.trim();
+          if (/^[0-9a-f]{40}$/.test(head)) tips.add(head);
+        }
+        for (const it of r.graph?.items ?? []) if (typeof it.startHead === 'string' && /^[0-9a-f]{40}$/.test(it.startHead) && !skip.has(real(this.buildPath(r, repo, it.id)))) tips.add(it.startHead);
+      }
+    }
+    const refs = await git(cwd, ['for-each-ref', '--format=%(objectname) %(refname)', W.REF_PREFIX]);
+    if (refs.code !== 0) return null;
+    // this card's own refs that point at a commit the engine already recorded as this card's (a scope-revert backup of the build it then
+    // landed) hold nothing foreign; every other v2 ref, this card's discarded-attempt backups included, protects what it reaches
+    const me = key ? this.c.store.get(key) : null;
+    const mine = new Set([me?.commitSha, ...(me?.landedShas ?? []), ...(me?.unlanded?.shas ?? [])].filter((x): x is string => typeof x === 'string'));
+    for (const l of refs.stdout.split('\n')) {
+      const [sha, ref] = l.trim().split(' ');
+      if (!sha || !/^[0-9a-f]{40}$/.test(sha)) continue;
+      if (key && ref?.startsWith(`${W.REF_PREFIX}${key}/`) && mine.has(sha)) continue;
+      tips.add(sha);
+    }
+    return tips;
+  }
+
+  /**
+   * Follow-up F2 (Reviewer F2-a/b/c, Security FS-2/FS-3), shared by `markOwn`, `conductorMade` and `ownCommits`: true (refuse) when any commit
+   * of `base..tip` is reachable from ANOTHER build folder or a v2 ref. The folders are the UNION of the engine's own records (every run's
+   * build and task folders, kept, unlanded and tamper-discarded ones, this card's own earlier ones included) and `git worktree list`; the
+   * refs are every `refs/conductor-v2/*` (other cards' backups and pins, this card's discarded-attempt backups). Only the folder the range
+   * is being judged in (`ownFolder`) and the person's checkout are left out. Fail closed: a worktree list, ref list or reachability check
+   * that cannot run refuses; a registered folder whose HEAD cannot be read refuses; a recorded folder that is not registered and cannot be
+   * read protects nothing (FS-3).
+   */
+  async reachableElsewhere(cwd: string, base: string, tip: string, ownFolder: string, key = ''): Promise<boolean> {
+    try {
+      const real = (p: string): string => {
+        try {
+          return realpathSync(p);
+        } catch {
+          return p;
+        }
+      };
+      // The snapshot of folders, HEADs and refs is read under the repository lock that opening, moving aside and removing a build folder take
+      // (follow-up root cause: a sibling folder caught half removed, its HEAD listed as zeros, made a sound range look unreadable and refused).
+      const common = await git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+      if (common.code !== 0 || !common.stdout.trim()) return true;
+      const lockKey = real(dirname(common.stdout.trim()));
+      const tips = await W.withRepoLock(lockKey, () => this.heldTips(cwd, ownFolder, key, real));
+      if (!tips) return true;
+      tips.delete(base);
+      if (!tips.size) return false;
+      // Security FS-4: whether a tip reaches a range commit, whatever base that tip's folder was opened on (never `--ancestry-path`, which
+      // misses a commit built on an older base). A range commit reachable from a tip has a root of the range below it that the tip also
+      // reaches, so each root is tested against each tip.
+      const roots = await this.rangeRoots(cwd, base, tip);
+      if (!roots) return true;
+      for (const r of roots) {
+        for (const t of tips) {
+          const anc = await git(cwd, ['merge-base', '--is-ancestor', r, t]);
+          if (anc.code === 0) return true;
+          if (anc.code !== 1) return true; // the check could not run: fail closed
+        }
+      }
+      return false;
+    } catch {
+      return true;
+    }
+  }
+
+  /** The commits of `base..tip` whose parents are all outside the range (the oldest ones), or null when the range cannot be listed. */
+  private async rangeRoots(cwd: string, base: string, tip: string): Promise<string[] | null> {
+    const listed = await git(cwd, ['rev-list', '--parents', '--max-count=201', tip, '--not', base]);
+    if (listed.code !== 0) return null;
+    const rows = listed.stdout.split('\n').map((l) => l.trim().split(' ')).filter((x) => x[0]);
+    if (rows.length > 200) return null;
+    const inRange = new Set(rows.map((r) => r[0]!));
+    return rows.filter((r) => r.slice(1).every((p) => !inRange.has(p))).map((r) => r[0]!);
+  }
+
+  /**
+   * Security FS-4: true (refuse) when any commit of `base..tip` does not descend from `base` (checked on the range's roots: the rest descend
+   * from them). A folder this run opened at `base` cannot honestly hold such a commit, and stamping it would re-parent its whole tree.
+   * Fail closed.
+   */
+  async outsideBase(cwd: string, base: string, tip: string): Promise<boolean> {
+    try {
+      const roots = await this.rangeRoots(cwd, base, tip);
+      if (!roots) return true;
+      for (const r of roots) if ((await git(cwd, ['merge-base', '--is-ancestor', base, r])).code !== 0) return true;
+      return false;
+    } catch {
+      return true;
+    }
+  }
+
   /** N14: reads the person's checkout as a fingerprint (read only). A field so a unit test can feed a differing state (Reviewer M19). */
   checkoutProbe: (repoPath: string) => Promise<string | null> = checkoutState;
 
@@ -327,7 +449,7 @@ export class Stages {
     // Security C-1: this card's commits are ONLY those from the base the build folder was opened at, and each must pass the Slice B ownership
     // rule (one parent, this run's marker, this card's key, owned by no other run). Never `--not HEAD`: the person may have reset, amended or
     // switched branches meanwhile, and their commits must never be claimed. Anything else: nothing is pinned, the card is planned again.
-    if (!/^[0-9a-f]{40}$/.test(base) || !(await this.conductorMade(repo.path, base, sha, run.rev, run.key))) {
+    if (!/^[0-9a-f]{40}$/.test(base) || !(await this.conductorMade(repo.path, base, sha, run.rev, run.key, buildWt))) {
       return this.toNeedsHuman(key, `${landed.detail}; the commits to keep could not all be shown to be this run's own, so nothing is pinned`, 'build', undefined, undefined, 'unclassified');
     }
     const ref = unlandedRef(run.key);
@@ -359,7 +481,7 @@ export class Stages {
       await this.notLanded(key, repo, sha, buildWt, base, { detail: 'the earlier change of this card is not landed yet' });
       return null;
     }
-    const landed = await this.land(key, repo.path, sha, base);
+    const landed = await this.land(key, repo.path, sha, base, buildWt);
     if (landed.ok) return landed.sha;
     await this.notLanded(key, repo, sha, buildWt, base, landed);
     return null;
@@ -1684,7 +1806,7 @@ export class Stages {
     if (head && head !== known && head !== run.baseSha && head !== run.crashSkip && !run.unlanded && !(await this.hasUncommitted(run.worktree))) {
       // Security B-4: adopt only commits THIS run made (one parent each, this run's "Built by Conductor (...). Plan rev N." marker). Anything
       // else (a person's commit after a crash) is never adopted, recorded or pushed: the range is remembered as seen and the card plans again.
-      if (!(await this.conductorMade(run.worktree, known, head, run.rev, run.key))) {
+      if (!(await this.conductorMade(run.worktree, known, head, run.rev, run.key, this.buildPath(run, repo, 'build')))) {
         // not this card's (the person's own work, or another card that landed on the same branch): this is not a crash window for this run.
         // Never adopted or recorded, so never pushed for this card; the range is remembered and the build simply goes on from the tip.
         this.patch(key, (r) => {
@@ -2083,7 +2205,7 @@ export class Stages {
   }
 
   /** Security B-4: every commit in `from..to` has exactly one parent and carries this run's commit marker (the text `commitAll` writes). */
-  private async conductorMade(cwd: string, from: string, to: string, rev: number, key: string): Promise<boolean> {
+  private async conductorMade(cwd: string, from: string, to: string, rev: number, key: string, ownFolder: string): Promise<boolean> {
     // Security B-5: the commit must belong to THIS card: its subject starts with `<KEY>: `, and no other run records or owns it
     const others = new Set<string>();
     for (const r of this.c.store.list()) {
@@ -2104,6 +2226,9 @@ export class Stages {
       if (!m || Number(m[1]) < 1 || Number(m[1]) > rev) return false;
       if (!subjectOk(msg.stdout) || others.has(row[0]!)) return false;
     }
+    // follow-up F2: never a commit another build folder or a v2 ref holds (one shared rule with markOwn and ownCommits)
+    if (await this.outsideBase(cwd, from, to)) return false; // FS-4: only commits that descend from the base
+    if (await this.reachableElsewhere(cwd, from, to, ownFolder, key)) return false;
     return true;
   }
 
