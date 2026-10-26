@@ -44,7 +44,7 @@ export function cursorProvider(d: ProviderDeps): Provider {
     async runReadOnly(req: ReadOnlyRunReq) {
       const cfg = d.getConfig();
       const bin = resolveBin(cfg.agents.cursor.bin);
-      if (!bin) return { ok: false, text: '', exitCode: null, errorKind: 'spawn' as const, error: `Cursor CLI "${cfg.agents.cursor.bin}" not found. Install it (curl https://cursor.com/install -fsS | bash) or set agents.cursor.bin.` };
+      if (!bin) return { ok: false, text: '', exitCode: null, errorKind: 'spawn' as const, notStarted: true, error: `Cursor CLI "${cfg.agents.cursor.bin}" not found. Install it (curl https://cursor.com/install -fsS | bash) or set agents.cursor.bin.` };
       const key = req.stage === 'plan' ? 'plan' : req.stage === 'plan_review' ? 'review' : 'verify';
       const sel = req.sel && req.sel.tool === 'cursor' ? req.sel : toolDefaultResolved(cfg, 'cursor'); // a selection for another tool is never applied here (CR-N2)
       const ce = childEnv('cursor', req.account, d.extraEnv, (text) => req.onEvent({ agent: 'conductor', stage: req.stage, kind: 'note', text }));
@@ -70,7 +70,7 @@ export function cursorProvider(d: ProviderDeps): Provider {
         const cfg = d.getConfig();
         const bin = resolveBin(cfg.agents.cursor.bin);
         if (!bin) {
-          return { ok: false, text: '', exitCode: null, errorKind: 'spawn' as const, error: `Cursor CLI "${cfg.agents.cursor.bin}" not found. Install it (curl https://cursor.com/install -fsS | bash) or set agents.cursor.bin.` };
+          return { ok: false, text: '', exitCode: null, errorKind: 'spawn' as const, notStarted: true, error: `Cursor CLI "${cfg.agents.cursor.bin}" not found. Install it (curl https://cursor.com/install -fsS | bash) or set agents.cursor.bin.` };
         }
         const sel = req.sel && req.sel.tool === 'cursor' ? req.sel : toolDefaultResolved(cfg, 'cursor'); // a selection for another tool is never applied here (CR-N2)
         // M8-3 (B5, S1, R2-1): default ⇒ today's exact composition. Named ⇒ the account env (pre-flight inside), then the envelope-resolved

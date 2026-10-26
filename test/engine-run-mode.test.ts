@@ -96,7 +96,7 @@ test('T2 engine-run-mode: stored approve-plan, project approve-plan, approve-ris
   } finally { await h.cleanup(); }
 });
 
-test('T3 engine-run-mode: plans already waiting stay waiting when Complete auto turns on (tick, settle, recover) — same rev, reasons, no approvedBy', async () => {
+test('T3 engine-run-mode (A3 item 5 replaces it on purpose): plans already waiting are approved automatically while Complete auto is on, at the rev read, recorded as auto and bulk — untrusted and forced ones too', async () => {
   const h = await makeHarness({ config: (c) => void ((c.pipeline as any).policy = 'approve-plan') });
   try {
     h.scenario({ claude: { '*': { plan: [{ json: {} }] } } });
@@ -111,10 +111,13 @@ test('T3 engine-run-mode: plans already waiting stay waiting when Complete auto 
     (h.cfg.pipeline as any).runMode = 'complete-auto';
     await h.engine.tick();
     await h.settle();
-    h.engine.recover();
-    await h.settle();
-    assert.deepEqual({ plain: snap(plain), imported: snap(imported) }, before, 'the mode never approves a waiting plan');
-    // retrying is a HUMAN action: the new plan passes the gate under the current mode (documented, not "the toggle approving")
+    for (const k of [plain, imported]) {
+      const r = h.run(k);
+      assert.notEqual(r.status, 'awaiting_approval', k);
+      assert.equal(r.rev, before[k === plain ? 'plain' : 'imported'].rev, 'approved at the rev it was read at');
+      assert.deepEqual([r.approvedBy, r.approvedBulk], ['auto', true], 'automatic and bulk, never a person');
+      assert.ok(r.history.some((l) => l.text === 'Plan approved automatically by Complete auto (it was waiting for approval)'), k);
+    }
   } finally { await h.cleanup(); }
 });
 

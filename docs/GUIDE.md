@@ -126,6 +126,12 @@ More: [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`TROUBLESHOOTING.md`](TROUBLESHOO
 - It fixes the cause and never turns a safety check off. It cannot touch the scan, your git identity, the push target or any setting, cannot move a card to Done or Pushed, and never resumes a card you parked.
 - Things only you can supply (an expired sign-in, no git identity, no network) stay in the column with the exact reason and are retried automatically.
 
+## Recovery ladder, in short
+
+- Under **Complete auto** no stop waits for you. After the Stuck resolver's look, a card that would stop goes on the **Recovery ladder** and the card says **Self-recovering**: it waits and checks again (sign-in, limits, network, a missing repository), switches to another configured tool of the same or a stronger isolation, or plans the card again from the current branch tip (a **fresh start**, with a cooldown of 0, 30 minutes, 2 hours, 6 hours, then a day; at most 6 fresh starts an hour across all cards; from the second one it asks for smaller tasks). Your checkout is never reset, and the work already landed stays.
+- A tool that tampers with a repository twice is banned there for good; a repository whose git settings Conductor cannot confirm are restored is quarantined (no agents, no pushes) until they match again. The safety banner's **Review** lists both and lets you lift a ban or release a repository.
+- Two kinds of stop still wait without a step of their own, and say so on the card: a secret-looking value, and a change that could not be landed on your checkout. **Retry** always works.
+
 ## Pushing, in short
 
 - Complete auto is on by default for a new install: it approves and builds plans, including protected files and large changes, without asking. An install that already had a config file keeps Per settings until you switch. To use Per settings, choose it in the run-mode control at the top of the board.

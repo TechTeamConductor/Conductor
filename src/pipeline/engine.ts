@@ -173,14 +173,17 @@ export class Engine {
       hist: (key, text) => this.d.store.update(key, (r) => void r.history.push({ ts: this.clock.now(), text })),
       routeStates: (role) => this.routeStates(role),
       bannedFor: (repo) => this.bannedIn(repo),
-      recordTamper: (repo, provider, code) => {
+      recordTamper: (repo, provider, code, tid) => {
         const id = this.repoId(repo);
         if (!id) throw new Error(`repository "${repo}" is not registered`);
-        return this.bans.record(id, provider, code, this.clock.now());
+        return this.bans.record(id, provider, code, this.clock.now(), tid);
       },
       quarantineRepo: (repo, q) => {
         const id = this.repoId(repo);
-        if (id) this.bans.quarantine(id, { ...q, since: this.clock.now() });
+        if (!id) return false;
+        const saved = this.bans.quarantine(id, { ...q, since: this.clock.now() });
+        void this.haltRepoJobs(repo, q.key); // A3: a job already running in that repository is stopped cleanly and waits too
+        return saved;
       },
       repoQuarantined: (repo) => this.repoQuarantined(repo),
       flushBans: () => this.bans.flush(),
@@ -460,6 +463,16 @@ export class Engine {
   /** Crash recovery: runs that were mid-flight when the process died go back to the queue. */
   recover(): void {
     const now = this.clock.now();
+    // Security A2-4: a tamper record or quarantine that never reached disk is re-applied from the run's marker (idempotent by its id), so a
+    // restart can never let the same tool build uncounted or Ship push in a repository whose settings were never confirmed
+    for (const r of this.d.store.list()) {
+      const m = r.pendingSafety;
+      if (!m) continue;
+      const id = this.repoId(m.repo);
+      if (!id) continue;
+      this.bans.record(id, m.provider, m.code, m.at, m.id);
+      if (m.fingerprint) this.bans.quarantine(id, { since: m.at, key: r.key, provider: m.provider, code: m.code, fingerprint: m.fingerprint });
+    }
     for (const r of this.d.store.list()) {
       // D-E: pauses live in memory — a limit-paused run re-seeds the pause of the account it hit, so a restart does not re-spawn into a known limit
       if (r.status === 'paused' && r.pauseKind === 'limit' && r.account && (r.pausedUntil ?? 0) > now && !this.pauses.has(accountKey(r.account))) {
@@ -504,6 +517,10 @@ export class Engine {
         await this.rerunFromHuman(r.key, rec.restart ?? { was: 'paused' }); // S24: the restart a person asked for, after the hour (it resets the ladder)
         continue;
       }
+      if (verdict.kind === 'fresh') {
+        await this.freshStart(r.key);
+        continue;
+      }
       this.d.store.update(r.key, (x) => {
         if (!Rec.waiting(x) || !x.recovery) return; // changed meanwhile (a person acted): leave it
         if (verdict.kind === 'resume') {
@@ -513,8 +530,19 @@ export class Engine {
           x.pauseReason = undefined;
           if (verdict.repo) x.repo = verdict.repo;
           x.history.push({ ts: now, text: `Self-recovering: the check passed, continuing with ${x.next}` });
+        } else if (verdict.kind === 'resolve') {
+          // the hourly cap cleared: the next job gives this stop its resolver look first (then its own rung if the resolver declines)
+          x.pendingResolve = { reason: x.recovery.reason || x.recovery.lastReason, origin: x.recovery.origin, code: x.recovery.code };
+          x.recovery = Rec.ungate(x.recovery);
+          x.status = 'queued';
+          x.pausedUntil = undefined;
+          x.pauseKind = undefined;
+          x.pauseReason = undefined;
+          if (Rec.resumable(x.recovery.origin)) x.next = x.recovery.origin;
+          x.history.push({ ts: now, text: 'Self-recovering: the Stuck resolver is available again and looks at this stop first' });
         } else {
-          x.recovery = Rec.again('ungate' in verdict && verdict.ungate ? Rec.ungate(x.recovery) : x.recovery, now);
+          x.recovery = Rec.again(x.recovery, now);
+          if (verdict.until && verdict.until > x.recovery.nextAt) x.recovery = { ...x.recovery, nextAt: verdict.until };
           x.pausedUntil = x.recovery.nextAt;
         }
       });
@@ -523,18 +551,27 @@ export class Engine {
   }
 
   /** The cheap check of one wait (no agent, no write). Placeholder classes (A2/A3) never pass. */
-  private async recoveryCheck(r: Run, rec0: Rec.RunRecovery, network: () => Promise<string>): Promise<{ kind: 'resume'; repo?: string } | { kind: 'wait'; ungate?: true } | { kind: 'restart' }> {
+  private async recoveryCheck(r: Run, rec: Rec.RunRecovery, network: () => Promise<string>): Promise<{ kind: 'resume'; repo?: string } | { kind: 'wait'; until?: number } | { kind: 'restart' } | { kind: 'fresh' } | { kind: 'resolve' }> {
     const now = this.clock.now();
-    let rec = rec0;
     if (rec.gate === 'resolver_cap') {
-      // the gate runs first: while the resolver's hourly cap is reached nothing else is checked
-      if (this.stages.resolverHourly(now) >= RESOLVER_MAX_PER_HOUR) return { kind: 'wait' };
-      rec = Rec.ungate(rec); // cleared: the stop's own code decides below (a placeholder stays a placeholder)
+      // the gate runs first: while the resolver's hourly cap is reached nothing else is checked. Cleared ⇒ the stop gets its resolver look
+      // (in a job, like any stop); declined ⇒ the stop's own rung, with its own code (a Slice B/C placeholder stays one)
+      return this.stages.resolverHourly(now) >= RESOLVER_MAX_PER_HOUR ? { kind: 'wait' } : { kind: 'resolve' };
     }
-    const wait = rec0.gate ? { kind: 'wait' as const, ungate: true as const } : { kind: 'wait' as const };
+    const wait = { kind: 'wait' as const };
     if (rec.code === 'tamper') return (await this.stages.tamperCleared(r.key)) ? { kind: 'resume' } : wait; // D5 wait (cheap checks only)
-    if (rec.placeholder || rec.class !== 'transient') return wait; // A2/A3 PLACEHOLDER: switch, fresh, secret, tamper and unnamed stops wait here
+    if (rec.placeholder) return wait; // SLICE B / SLICE C PLACEHOLDER: a secret or a failed landing waits here, no agent
+    if (rec.class === 'fresh' || rec.class === 'switch') {
+      // R-fresh: the per-card cooldown is over (nextAt); the global cap of fresh starts per hour across all cards makes it wait, never stop
+      const recent = Rec.freshInLastHour(this.d.store.list(), now);
+      if (recent.length >= Rec.GLOBAL_FRESH_PER_HOUR) return { kind: 'wait', until: recent[recent.length - Rec.GLOBAL_FRESH_PER_HOUR]! + 3_600_000 };
+      return { kind: 'fresh' };
+    }
     switch (rec.code) {
+      case 'checkout':
+      case 'install_failed':
+      case 'setup':
+        return { kind: 'resume' }; // the stage tries again (its own first step is the check); the backoff bounds it
       case 'restart_guard':
         return (r.restartTimes ?? []).filter((t) => now - t < 3_600_000).length < 5 ? { kind: 'restart' } : wait;
       case 'no_repo': {
@@ -628,6 +665,7 @@ export class Engine {
     // 2c. Recovery ladder: due waits get their cheap check here (never an agent); the scheduler below never starts a waiting card
     await this.quarantineTick().catch((e) => log.warn(`quarantine check failed: ${errMsg(e)}`));
     await this.recoveryTick().catch((e) => log.warn(`recovery check failed: ${errMsg(e)}`));
+    this.completeAutoSweep();
     // 3. claims
     const runKeys = new Set(this.d.store.list().map((r) => r.key));
     for (const item of this.board.items({ parentId: null })) {
@@ -642,7 +680,7 @@ export class Engine {
         ignored.push({ key: item.key, reason: `Cards of kind "${item.kind}" are not supported yet — create it as a work item.` });
         continue;
       }
-      if (!this.board.claimable(['work'], (dep, dependant) => this.dependencyShipped(dep, dependant)).some((c) => c.id === item.id)) {
+      if (!this.board.claimable(['work'], (dep, dependant) => this.dependencyShipped(dep, dependant), { goneSatisfied: effectiveRecovery(this.d.getConfig()) }).some((c) => c.id === item.id)) {
         ignored.push({ key: item.key, reason: this.shipEffective() ? 'Waiting for the cards it depends on to be done and pushed.' : 'Waiting for the cards it depends on to be done.' });
         continue;
       }
@@ -839,23 +877,7 @@ export class Engine {
       }
     }
     const repo = run0.repo ? null : this.resolveRepo(item ? this.board.project(item.projectId) : undefined);
-    const obsolete = retryStage ? [] : run0.bugs.filter((b) => b.status === 'open' && b.itemId);
-    // a re-plan replaces the task graph: its subtask cards are superseded (card ids resolved now — the keys are all the run records)
-    const superseded = retryStage || !run0.graph
-      ? []
-      : run0.graph.items.flatMap((it) => {
-          const card = it.key ? this.board.item(it.key) : undefined;
-          return card && card.parentId === run0.itemId ? [{ effKey: `subtask-cancel:${run0.graph!.rev}:${it.id}`, id: card.id, rev: run0.graph!.rev }] : [];
-        });
-    // cards whose creation effect applied but whose key the graph never recorded (crash/transient window) are found through the effect's refId
-    if (!retryStage && run0.graph) {
-      for (const [ek, rec] of Object.entries(run0.effects)) {
-        if (!ek.startsWith(`subtask:${run0.graph.rev}:`) || rec.status !== 'done' || !rec.refId) continue;
-        const card = this.board.item(rec.refId);
-        const id = ek.split(':')[2]!;
-        if (card && card.parentId === run0.itemId && !superseded.some((c) => c.id === card.id)) superseded.push({ effKey: `subtask-cancel:${run0.graph.rev}:${id}`, id: card.id, rev: run0.graph.rev });
-      }
-    }
+    const { obsolete, superseded } = retryStage ? { obsolete: [], superseded: [] } : this.replanTargets(run0);
     this.d.store.update(key, (r) => {
       const now = this.clock.now();
       r.restartTimes = [...recent, nowT];
@@ -907,42 +929,145 @@ export class Engine {
         }
         r.history.push({ ts: now, text: `Retrying ${retryStage} (requested by you)` });
       } else {
-        r.rev += 1;
-        r.next = 'plan';
-        r.loop = 1;
-        r.loopBudget = cfg.pipeline.maxLoops;
-        if (!keepCommits) {
-          r.commitSha = undefined; // work was reset to base: the old commit no longer exists on the branch
-          r.landedShas = undefined;
-          r.shipSha = undefined;
-          r.shipBase = undefined;
-        }
-        r.shipHold = undefined;
-        r.shipUnblockedAt = undefined;
-        r.planApproved = false;
-        r.planReviewDone = false;
-        r.planReviewRounds = 0;
-        r.commitNote = undefined;
+        Engine.applyReplan(r, cfg, keepCommits, superseded);
         r.feedback = undefined;
-        r.verdict = null;
-        for (const b of r.bugs) if (b.status === 'open') b.status = 'closed';
-        for (const [ek, rec] of Object.entries(r.effects)) if (ek.startsWith(`subtask:${r.rev - 1}:`) && rec.status === 'pending') rec.status = 'done'; // never create cards for a discarded graph
-        r.graph = undefined;
-        for (const c of superseded) Effects.enqueue(r, c.effKey, { kind: 'subtask-cancel', payload: { itemId: c.id, rev: c.rev } });
         r.history.push({ ts: now, text: `Re-planning from scratch (rev ${r.rev}) — requested by you` });
       }
     });
-    if (superseded.length) await this.effects.flush(key);
-    if (obsolete.length) {
-      const rev = this.d.store.get(key)?.rev ?? run0.rev + 1;
-      for (const b of obsolete) await this.effects.close(key, `bugclose:${b.fp}:rerun${rev}`, b.itemId!, 'done');
-    }
+    await this.finishReplan(key, run0.rev, superseded, obsolete);
     if (!this.d.store.get(key)!.repo) {
       await this.stages.toNeedsHuman(key, `Still no repository for this card. Registered: ${cfg.repos.map((r) => r.name).join(', ') || '(none)'}. Set the project's repository and move it back to To do.`, 'plan', undefined, 'no_repo');
       return;
     }
     await this.stages.applyStage(key, retryStage === 'build' ? 'building' : retryStage === 'verify' ? 'verifying' : 'planning');
     this.tickSoon();
+  }
+
+  /**
+   * R-fresh (plan Rev 2, B1/N4/N5/N8): a NEW plan revision on the current branch tip, through the same restart block as a person's restart.
+   * Never resets or cleans the person's checkout (the commits already landed stay) and never touches `restartTimes`. Renews the per-attempt
+   * budgets (agent runs, loops, heal budgets); never the resolver's per-card / pair / cause caps, its hourly cap or the once-per-card
+   * extensions. The plan prompt gets a FIXED engine note (R-split from the 2nd fresh start); the stop's own text goes in as fenced data.
+   * The card's current text is taken, and a tainted author always marks it untrusted again.
+   */
+  private async freshStart(key: string): Promise<void> {
+    const run0 = this.d.store.get(key);
+    if (!run0 || !Rec.waiting(run0) || !run0.recovery) return;
+    const item = this.board.item(run0.itemId);
+    const now = this.clock.now();
+    if (!item) {
+      this.d.store.update(key, (r) => {
+        r.status = 'aborted';
+        r.next = 'none';
+        r.pauseKind = undefined;
+        r.pausedUntil = undefined;
+        r.history.push({ ts: now, text: 'The card was removed from the board — stopped' });
+      });
+      return;
+    }
+    const cfg = this.d.getConfig();
+    const rec = run0.recovery;
+    const counted = rec.code !== 'integrity'; // a description change is new input, not a retry: it does not count toward the cooldown
+    const n = rec.freshStarts + (counted ? 1 : 0);
+    const split = counted && rec.freshStarts >= Rec.SPLIT_FROM;
+    const note = Rec.freshNote(rec.code, n, split);
+    const { obsolete, superseded } = this.replanTargets(run0);
+    const secrets = this.secretsFor(run0);
+    const text = `R-fresh: planning again (fresh start ${n}${split ? ', split into smaller tasks' : ''}) — ${rec.lastReason}`;
+    this.d.store.update(key, (r) => {
+      if (!Rec.waiting(r)) return; // a person acted meanwhile
+      r.agentRuns = 0;
+      r.buildFails = 0;
+      r.emptyRetries = undefined;
+      r.scopeRevertsUsed = undefined;
+      r.installWaits = undefined;
+      r.integrityReplans = undefined;
+      // N4: resolverUsed / resolverRounds / resolverCauseUsed / resolverExtended / resolverRuns stay as they are (lifetime limits per card)
+      const desc = item.description ?? '';
+      if (sha1(desc) !== r.descHash || item.title !== r.title) {
+        r.title = item.title;
+        r.description = desc;
+        r.descHash = sha1(desc);
+      }
+      if (item.createdBy === undefined || TAINTED_ACTORS.includes(item.createdBy)) r.untrusted = true; // N8: re-derived from the card (an unknown author counts as tainted), never cleared here
+      r.approvedBy = undefined;
+      r.approvedBulk = undefined;
+      r.holdReasons = undefined;
+      r.risks = undefined;
+      r.forcedHold = undefined;
+      Engine.applyReplan(r, cfg, true, superseded); // keepCommits: the person's checkout is never reset (B1)
+      r.freshNote = note;
+      r.feedback = rec.reason ? truncate(redact(rec.reason, secrets), 2000) : undefined;
+      r.status = 'queued';
+      r.pauseKind = undefined;
+      r.pausedUntil = undefined;
+      r.pauseReason = undefined;
+      r.needsHuman = undefined;
+      r.moved = undefined;
+      r.recovery = Rec.freshStarted(r.recovery, { now, counted, text, code: rec.code });
+      r.history.push({ ts: now, text });
+    });
+    await this.finishReplan(key, run0.rev, superseded, obsolete);
+    await this.stages.applyStage(key, 'planning');
+    this.tickSoon();
+  }
+
+  /**
+   * The restart block shared by a person's restart (`rerunFromHuman`) and the Recovery ladder's R-fresh (extracted once, not copied; B1):
+   * the bug cards to close and the subtask cards a re-plan supersedes (card ids resolved now — the keys are all in the run records).
+   */
+  private replanTargets(run0: Run): { obsolete: Run['bugs']; superseded: { effKey: string; id: string; rev: number }[] } {
+    const obsolete = run0.bugs.filter((b) => b.status === 'open' && b.itemId);
+    const superseded = !run0.graph
+      ? []
+      : run0.graph.items.flatMap((it) => {
+          const card = it.key ? this.board.item(it.key) : undefined;
+          return card && card.parentId === run0.itemId ? [{ effKey: `subtask-cancel:${run0.graph!.rev}:${it.id}`, id: card.id, rev: run0.graph!.rev }] : [];
+        });
+    // cards whose creation effect applied but whose key the graph never recorded (crash/transient window) are found through the effect's refId
+    if (run0.graph) {
+      for (const [ek, rec] of Object.entries(run0.effects)) {
+        if (!ek.startsWith(`subtask:${run0.graph.rev}:`) || rec.status !== 'done' || !rec.refId) continue;
+        const card = this.board.item(rec.refId);
+        const id = ek.split(':')[2]!;
+        if (card && card.parentId === run0.itemId && !superseded.some((c) => c.id === card.id)) superseded.push({ effKey: `subtask-cancel:${run0.graph.rev}:${id}`, id: card.id, rev: run0.graph.rev });
+      }
+    }
+    return { obsolete, superseded };
+  }
+
+  /** The re-plan part of the restart block, inside the caller's single run write: a new plan revision; the commits are kept unless reset. */
+  private static applyReplan(r: Run, cfg: Config, keepCommits: boolean, superseded: { effKey: string; id: string; rev: number }[]): void {
+    r.rev += 1;
+    r.next = 'plan';
+    r.loop = 1;
+    r.loopBudget = cfg.pipeline.maxLoops;
+    if (!keepCommits) {
+      r.commitSha = undefined; // work was reset to base: the old commit no longer exists on the branch
+      r.landedShas = undefined;
+      r.shipSha = undefined;
+      r.shipBase = undefined;
+    }
+    r.shipHold = undefined;
+    r.shipUnblockedAt = undefined;
+    r.planApproved = false;
+    r.planReviewDone = false;
+    r.planReviewRounds = 0;
+    r.commitNote = undefined;
+    r.verdict = null;
+    for (const b of r.bugs) if (b.status === 'open') b.status = 'closed';
+    for (const [ek, rec] of Object.entries(r.effects)) if (ek.startsWith(`subtask:${r.rev - 1}:`) && rec.status === 'pending') rec.status = 'done'; // never create cards for a discarded graph
+    r.graph = undefined;
+    for (const c of superseded) Effects.enqueue(r, c.effKey, { kind: 'subtask-cancel', payload: { itemId: c.id, rev: c.rev } });
+  }
+
+  /** The board effects of a re-plan, after its run write. */
+  private async finishReplan(key: string, rev0: number, superseded: { effKey: string; id: string; rev: number }[], obsolete: Run['bugs']): Promise<void> {
+    if (superseded.length) await this.effects.flush(key);
+    if (obsolete.length) {
+      const rev = this.d.store.get(key)?.rev ?? rev0 + 1;
+      for (const b of obsolete) await this.effects.close(key, `bugclose:${b.fp}:rerun${rev}`, b.itemId!, 'done');
+    }
   }
 
   // ───────────────────────── scheduling ─────────────────────────
@@ -1054,6 +1179,12 @@ export class Engine {
 
   private async runJob(key: string, ac: AbortController): Promise<void> {
     await this.snapshotIdentity(key); // before any agent of this run starts
+    const owed = this.d.store.get(key)?.pendingResolve;
+    if (owed) {
+      // A3: a stop that waited behind the resolver's hourly cap gets its resolver look now; declined ⇒ its own rung (toNeedsHuman decides)
+      this.d.store.update(key, (r) => void (r.pendingResolve = undefined));
+      await this.stages.toNeedsHuman(key, owed.reason, owed.origin, undefined, undefined, owed.code as Rec.RecoveryCode);
+    }
     for (let i = 0; ; i++) {
       const run = this.d.store.get(key);
       if (!run || ac.signal.aborted || run.status !== 'running') return;
@@ -1261,10 +1392,79 @@ export class Engine {
     }
   }
   private quarantineChecked = new Map<string, number>();
+  /** Complete auto as seen on the previous tick (undefined at start: the first tick counts as a switch on). */
+  private lastCompleteAuto: boolean | undefined;
+
+  /**
+   * Complete auto only, each tick (no agent here):
+   * - C7: on the switch from Per settings (or at start), engine-made `needs_human` cards go back on the Recovery ladder;
+   * - plan item 5 (A1, N8): every plan waiting for approval is approved at once, at the rev just read, by the Complete auto decision,
+   *   recorded as automatic and bulk ("approved automatically by Complete auto", never a person's approval).
+   */
+  private completeAutoSweep(): void {
+    const on = effectiveRecovery(this.d.getConfig());
+    const edge = on && this.lastCompleteAuto !== true;
+    this.lastCompleteAuto = on;
+    if (!on) return;
+    for (const r of this.d.store.list()) {
+      if (edge && r.status === 'needs_human') this.stages.reenterLadder(r.key);
+      if (r.status !== 'awaiting_approval') continue;
+      const rev = this.stages.completeAutoApproves(r.key); // synchronous: no await between this check and the approval
+      if (rev === null) continue;
+      this.approve(r.key, 'auto', rev, false, true);
+      this.d.store.update(r.key, (x) => void x.history.push({ ts: this.clock.now(), text: 'Plan approved automatically by Complete auto (it was waiting for approval)' }));
+    }
+  }
+
+  /**
+   * A3: when a repository becomes quarantined, a job already running there (another card) is stopped cleanly: the abort goes through its
+   * envelope (git settings restored against ITS own snapshot), its attempt is refunded, and it waits queued (the scheduler skips the repo).
+   */
+  private async haltRepoJobs(repo: string, exceptKey: string): Promise<void> {
+    for (const k of [...this.jobs.keys()]) {
+      if (k === exceptKey) continue;
+      const run = this.d.store.get(k);
+      if (!run || run.repo !== repo) continue;
+      await this.stopJob(k);
+      const after = this.d.store.get(k);
+      if (!after || after.status !== 'running') continue;
+      this.d.store.update(k, (x) => {
+        x.agentRuns = Math.max(0, x.agentRuns - 1);
+        x.status = 'queued';
+        x.history.push({ ts: this.clock.now(), text: `Stopped: ${repo} is quarantined after a tool tampered with it. This card continues when the repository is released.` });
+      });
+    }
+  }
 
   /** D5: every recorded tamper count and ban (repository, tool). Read-only view for the dashboard/API. */
   toolBans(): ReturnType<ToolBans['list']> {
     return this.bans.list();
+  }
+  /** A2-1: the quarantined repositories (name, since, the tool and tamper code). Read-only view for the dashboard/API. */
+  quarantines(): { repo: string; since: number; provider: ProviderId; code: string; key: string }[] {
+    return this.bans.quarantinedRepos().flatMap((id) => {
+      const q = this.bans.quarantined(id);
+      return q ? [{ repo: id.name, since: q.since, provider: q.provider, code: q.code, key: q.key }] : [];
+    });
+  }
+
+  /**
+   * A PERSON releases a quarantined repository (dashboard/API only, same checks as every mutation): they accept the repository's git settings
+   * and hooks as they are now. Never the resolver, the ladder, the importer or a backup restore.
+   */
+  releaseQuarantine(repo: string): void {
+    const id = this.repoId(repo);
+    if (!id) throw new EngineError('bad_repo', 'Unknown repository.');
+    let done: boolean;
+    try {
+      done = this.bans.release(id);
+    } catch (e) {
+      throw new EngineError('bad_state', errMsg(e));
+    }
+    if (!done) throw new EngineError('missing', 'That repository is not quarantined.');
+    log.info(`quarantine released by a person: ${repo}`);
+    this.changed();
+    this.tickSoon();
   }
 
   /**
@@ -1741,6 +1941,7 @@ export class Engine {
       offline: this.probe.last()?.state === 'offline' && this.clock.now() - (this.probe.last()?.at ?? 0) < 60_000,
       lastPollError: storageProblem,
       storageProblem,
+      bannedTools: this.bans.list().filter((b) => b.banned).length,
       safetyProblems: [...this.bans.problems(), ...this.bans.quarantinedRepos().map((r) => `${r.name} is quarantined: a tool changed its git settings or hooks and Conductor could not confirm they are back. No agent runs and nothing is pushed there until they match their earlier state again.`)],
       pollSeconds: TICK_MS / 1000,
       ignored: [...this.ignored],

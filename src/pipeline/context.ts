@@ -44,9 +44,9 @@ export interface PipelineCtx {
   /** D5: tools banned from every write-capable role in this repository (engine-owned state; read-only view). */
   bannedFor(repo: string): readonly ProviderId[];
   /** D5: record one tamper (typed code from the envelope) by a tool in a repository. Engine code only; never on the resolver host. */
-  recordTamper(repo: string, provider: ProviderId, code: TamperCode): { tampers: number; banned: boolean; newlyBanned: boolean; persisted: boolean };
+  recordTamper(repo: string, provider: ProviderId, code: TamperCode, id?: string): { tampers: number; banned: boolean; newlyBanned: boolean; persisted: boolean };
   /** A2-1: hold the repository (no agent job, no push) until its live git settings match `fingerprint` again. Engine code only. */
-  quarantineRepo(repo: string, q: { key: string; provider: ProviderId; code: TamperCode; fingerprint: MetaFingerprint }): void;
+  quarantineRepo(repo: string, q: { key: string; provider: ProviderId; code: TamperCode; fingerprint: MetaFingerprint }): boolean;
   repoQuarantined(repo: string): boolean;
   /** Write a tamper record a failed write left in memory. True when nothing is pending. */
   flushBans(): boolean;

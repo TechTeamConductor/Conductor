@@ -883,8 +883,10 @@ function computeBanners(wizard) {
   if (eng.offline) {
     out.push({ id: 'offline', cls: 'b-limit', icon: 'clock', title: 'Offline', text: ' — no network.', lines: ['Still working offline: the board, notes, history, project context and quality gates. Planning, review, verification and builds wait for the network and resume by themselves.'] });
   }
-  if (eng.safetyProblems && eng.safetyProblems.length) {
-    out.push({ id: 'safety', cls: 'b-error', icon: 'warn', title: 'A safety hold is in effect', text: '', lines: eng.safetyProblems.slice(0, 6), list: true });
+  if ((eng.safetyProblems && eng.safetyProblems.length) || eng.bannedTools > 0) {
+    const lines = (eng.safetyProblems || []).slice(0, 6);
+    if (eng.bannedTools > 0) lines.push(eng.bannedTools === 1 ? 'One tool is banned from writing code in a repository after tampering twice.' : eng.bannedTools + ' tool bans are in effect after tampering.');
+    out.push({ id: 'safety', cls: 'b-error', icon: 'warn', title: 'A safety hold is in effect', text: '', lines, list: true, action: { label: 'Review', onclick: () => openSafetyDialog() } });
   }
   if (eng.storageProblem || eng.lastPollError) {
     out.push({ id: 'storage', cls: 'b-error', icon: 'warn', title: 'The board cannot be saved right now', text: ' ' + (eng.storageProblem || eng.lastPollError), lines: ['Check free disk space and permissions on the data folder. Conductor keeps retrying; running stages are not affected.'] });
@@ -3623,6 +3625,36 @@ function confirmDialog(o) {
     dlg.addEventListener('close', () => done(dlg.returnValue === 'ok'), { once: true });
     dlg.showModal();
   });
+}
+
+/* D5 tool bans and repository quarantines (no-human-stops A3, Reviewer A2-5): a person's view and way out, through the API (CSRF header). */
+async function openSafetyDialog() {
+  let data;
+  try { data = await api('GET', '/api/tool-bans'); } catch (e) { toast('error', e.message || 'Could not read the tool bans.'); return; }
+  const bans = (data.bans || []).filter((b) => b.banned || b.tampers > 0);
+  const qs = data.quarantines || [];
+  const lift = async (b) => {
+    const ok = await confirmDialog({ title: `Lift the ban on ${AGENT_LABEL[b.provider] || b.provider} in ${b.repo}?`, body: `${AGENT_LABEL[b.provider] || b.provider} tampered with this repository ${b.tampers} time(s). Lifting the ban lets it write code there again, with two new chances. Only do this if you understand what it changed.`, confirmLabel: 'Lift the ban', danger: true });
+    if (!ok) return;
+    try { await api('POST', '/api/tool-bans/lift', { repo: b.repo, provider: b.provider }); toast('info', 'Ban lifted.'); $('#dlg').close(); } catch (e) { toast('error', e.message || 'Could not lift the ban.'); }
+  };
+  const release = async (q) => {
+    const ok = await confirmDialog({ title: `Release ${q.repo}?`, body: 'Conductor could not confirm this repository\u2019s git settings and hooks are back as they were before a tool tampered with them. Releasing it accepts them as they are now: agents run and pushes happen there again. Check .git/config and .git/hooks first.', confirmLabel: 'Release the repository', danger: true });
+    if (!ok) return;
+    try { await api('POST', '/api/tool-bans/release', { repo: q.repo }); toast('info', 'Repository released.'); $('#dlg').close(); } catch (e) { toast('error', e.message || 'Could not release the repository.'); }
+  };
+  const body = [
+    h('h3', null, 'Tool bans'),
+    bans.length ? h('ul', { class: 'safety-list' }, bans.map((b) => h('li', null,
+      h('span', null, `${AGENT_LABEL[b.provider] || b.provider} in ${b.repo}: ${b.banned ? 'banned' : 'not banned'} (${b.tampers} tamper${b.tampers === 1 ? '' : 's'})`),
+      b.banned ? h('button', { type: 'button', class: 'btn btn-sm', onclick: () => lift(b) }, 'Lift ban') : null))) : h('p', { class: 'muted' }, 'No tool is banned.'),
+    h('h3', null, 'Quarantined repositories'),
+    qs.length ? h('ul', { class: 'safety-list' }, qs.map((q) => h('li', null,
+      h('span', null, `${q.repo}: since ${fmtWhen(q.since)}, after ${AGENT_LABEL[q.provider] || q.provider} (${q.key})`),
+      h('button', { type: 'button', class: 'btn btn-sm', onclick: () => release(q) }, 'Release')))) : h('p', { class: 'muted' }, 'No repository is quarantined.'),
+  ];
+  const dlg = dlgShell('Safety holds', body, [h('button', { type: 'button', class: 'btn', onclick: () => $('#dlg').close() }, 'Close')], (e) => e.preventDefault());
+  dlg.showModal();
 }
 
 function dlgShell(title, bodyNodes, footNodes, onSubmit, wide) {

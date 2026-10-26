@@ -100,16 +100,17 @@ test('A2 (R-switch): a read-only stage that fails twice on Cursor moves to Claud
   }
 });
 
-test('A2 (R-switch, mutation-checked): a switch never goes to a weaker provider — Claude failing twice is not handed to Cursor; the card waits', async () => {
+test('A2 (R-switch, mutation-checked; A3 update): a switch never goes to a weaker provider — Claude failing twice is not handed to Cursor; with no candidate the card gets R-fresh instead', async () => {
   const h = await harness('complete-auto');
   try {
     assert.deepEqual(h.cfg.roles.planning.providers, ['claude', 'cursor']);
     h.scenario({ claude: { '*': { plan: [{ error: 'boom' }, { error: 'boom' }] } } });
     const key = h.issue('Add the greeting');
     await h.settle();
-    const rec = recovering(h.run(key), 'agent_failed');
-    assert.equal(rec.class, 'switch');
-    assert.equal(rec.placeholder, true, 'no candidate: the wait A3 turns into R-fresh');
+    const r = h.run(key);
+    const rec = recovering(r, 'agent_failed'); // the fake keeps failing: after one fresh start it waits for the 30-minute cooldown
+    assert.equal(rec.freshStarts, 1);
+    assert.ok(r.history.some((l) => /^R-fresh: planning again \(fresh start 1\) — The tool failed twice/.test(l.text)));
     assert.ok(!h.calls().some((c) => c.who === 'cursor' && c.stage === 'plan'), 'Cursor (partial) never took over from Claude (verified)');
   } finally {
     await h.cleanup();
@@ -257,7 +258,10 @@ test('A2 static (R1, Security R3): the resolver can never reach a ban; only the 
   assert.deepEqual(writers, ['src/pipeline/bans.ts', 'src/pipeline/engine.ts']);
   for (const f of ['src/migrate.ts', 'src/runtime.ts', 'src/schema/backup.ts']) assert.doesNotMatch(readFileSync(join(ROOT, f), 'utf8'), /ban/i, f);
   // no run record carries the ban
-  assert.doesNotMatch(strip(readFileSync(join(ROOT, 'src/types.ts'), 'utf8')), /banned|tampers/);
+  const types = strip(readFileSync(join(ROOT, 'src/types.ts'), 'utf8'));
+  const runIface = types.slice(types.indexOf('export interface Run {'), types.indexOf('\n}\n', types.indexOf('export interface Run {')));
+  assert.ok(runIface.length > 1000);
+  assert.doesNotMatch(runIface, /banned|tampers/);
 });
 
 test('A2 static (D5): every route() a run\'s stage uses passes the repository\'s bans', () => {

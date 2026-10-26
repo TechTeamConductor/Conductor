@@ -275,7 +275,7 @@ async function runClaudeBody(call: ClaudeCall): Promise<AgentResult> {
     observed: call.profile === 'research' ? { read: [...observed.read].slice(0, 100), listed: [...observed.listed].slice(0, 200), queries: observed.queries } : undefined,
   };
 
-  if (proc.spawnError) return { ...base, errorKind: 'spawn', error: `could not start claude: ${proc.spawnError}` };
+  if (proc.spawnError) return { ...base, errorKind: 'spawn', notStarted: true, error: `could not start claude: ${proc.spawnError}` };
   if (isolationViolation) return { ...base, errorKind: 'isolation', error: `Isolation check failed: ${isolationViolation}` };
   if (proc.aborted) return { ...base, errorKind: 'aborted', error: 'aborted' };
   if (proc.timedOut) return { ...base, errorKind: proc.timedOut === 'idle' ? 'timeout_idle' : 'timeout_hard', error: `claude timed out (${proc.timedOut})` };

@@ -200,7 +200,7 @@ test('a person-parked run is never touched by the resolver', async () => {
   }
 });
 
-test('crash recovery: a run found with the resolver marker a SECOND time goes to the Recovery ladder (A1, S28); the marker is cleared and the resolver does not run again', async () => {
+test('crash recovery: a run found with the resolver marker a SECOND time goes to the Recovery ladder (A1, S28; A3: R-fresh); the marker is cleared and the resolver does not run again', async () => {
   const h = await harness();
   try {
     h.scenario({ claude: { '*': { resolver: [reply({ action: 'retry_stage', origin: 'build' })] } } });
@@ -220,7 +220,9 @@ test('crash recovery: a run found with the resolver marker a SECOND time goes to
     assert.equal(run.resolverUsed, 1, 'the counter was already spent');
     assert.equal(rec.origin, 'build');
     await h.settle();
-    recovering(h.run(key), 'resolver_crash');
+    assert.equal(h.run(key).status, 'ready', 'A3: R-fresh planned it again and it finished');
+    assert.ok(h.run(key).history.some((l) => /^R-fresh: planning again/.test(l.text)));
+    assert.equal(h.run(key).resolverUsed, 1, 'N4: a fresh start never renews the resolver budget');
     assert.equal(resolverCalls(h).length, 0);
     assert.equal((await stuckComments(h, key)).length, 0);
   } finally {

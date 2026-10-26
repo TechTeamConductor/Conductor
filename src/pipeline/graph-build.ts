@@ -25,9 +25,10 @@ import { git, gitOk } from '../git/exec.ts';
 import { redact } from '../redact.ts';
 import { truncate } from '../util.ts';
 import type { PipelineCtx } from './context.ts';
-import { isTamper, postBuildChecks, runBuild, type BuildInput, type Exemption, type TamperCode } from './envelope.ts';
+import { isTamper, postBuildChecks, postBuildProblem, runBuild, type BuildInput, type Exemption, type TamperCode } from './envelope.ts';
 import { EMPTY_ATTEMPT_NOTE } from './selfheal.ts';
-import { effectiveFixtureRewrite, effectiveHeal } from '../policy/policy.ts';
+import { effectiveFixtureRewrite, effectiveHeal, effectiveRecovery } from '../policy/policy.ts';
+import * as Rec from './recovery.ts';
 import { ANALYSIS_ROLES, ancestorsOf, itemMarker, newNonce, parseItemMarker, pickReadyBuilds, propagateBlocked, readySet, sanitizeLine, stripInvisible } from './graph.ts';
 import type { Hold } from './stages.ts';
 import type { RecoveryCode } from './recovery.ts';
@@ -249,7 +250,16 @@ export class GraphBuilder {
     try {
       refs = await W.backupRefs(wt, run.key, run.rev);
     } catch (e) {
-      await h.toNeedsHuman(key, `Unfinished work on ${id} from before a restart could not be backed up (${truncate(String((e as Error)?.message ?? e), 160)}), so Conductor will not discard it. Check the worktree, then move the card to To do.`, 'build');
+      // S8 (Complete auto, N7): a task's own build folder is moved aside (never deleted, never reset); the person's checkout is never moved
+      if (effectiveRecovery(h.c.cfg()) && !(await W.isMainCheckout(wt).catch(() => true))) {
+        try {
+          const aside = await W.moveDetachedAside(h.repo(run).path, wt);
+          h.note(key, 'build', `The folder of ${id} could not be backed up, so it was moved aside to ${aside} (nothing deleted).`);
+        } catch {
+          /* left where it is; a kept folder is never deleted */
+        }
+      }
+      await h.toNeedsHuman(key, `Unfinished work on ${id} from before a restart could not be backed up (${truncate(String((e as Error)?.message ?? e), 160)}), so Conductor will not discard it. Check the worktree, then move the card to To do.`, 'build', undefined, undefined, 'backup_failed');
       return 'stop';
     }
     const target = start ?? run.commitSha ?? run.baseSha;
@@ -541,7 +551,7 @@ export class GraphBuilder {
           x.nonce = undefined;
           x.note = truncate(out.reason, 600);
         });
-        return h.toNeedsHuman(key, out.reason, 'build', undefined, undefined, out.code === 'isolation_pre' ? 'isolation_pre' : undefined);
+        return h.toNeedsHuman(key, out.reason, 'build', undefined, undefined, Rec.heldCode(out.code));
       }
       case 'failed': {
         const res = out.res;
@@ -611,7 +621,8 @@ export class GraphBuilder {
     const dir = wt ?? run.worktree;
     if (how !== 'built') {
       const ex = h.exemption(key, plan);
-      const problem = await postBuildChecks(dir, run.baseSha, ex.paths, h.c.scanEntriesFor(run), scopeSince, { deferFixtureShapes: h.c.shipEffective(), notes: ex.notes });
+      const pb = await postBuildProblem(dir, run.baseSha, ex.paths, h.c.scanEntriesFor(run), scopeSince, { deferFixtureShapes: h.c.shipEffective(), notes: ex.notes });
+      const problem = pb?.text ?? null;
       if (problem) {
         if (this.queueFixtureRewrite(key, id, problem, dir === run.worktree ? sha : undefined)) return 'stop';
         this.setItem(key, id, (x) => {
@@ -620,7 +631,7 @@ export class GraphBuilder {
           x.nonce = undefined;
           x.note = truncate(problem, 600);
         });
-        await h.toNeedsHuman(key, problem, 'build');
+        await h.toNeedsHuman(key, problem, 'build', undefined, undefined, pb!.kind === 'scope' ? 'scope' : 'secret');
         return 'stop';
       }
     }
@@ -662,7 +673,7 @@ export class GraphBuilder {
         x.nonce = undefined;
         x.note = truncate(landed.detail, 600);
       });
-      await h.toNeedsHuman(key, `${landed.detail}.${kept}`, 'build');
+      await h.toNeedsHuman(key, `${landed.detail}.${kept}`, 'build', undefined, undefined, 'landing'); // S13: Slice C
       return 'stop';
     }
     sha = landed.sha;

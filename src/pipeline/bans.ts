@@ -36,6 +36,8 @@ export interface ToolBanEntry {
   kinds: TamperCode[];
   /** Set when a person lifted the ban (the count starts again from 0). */
   liftedAt?: number;
+  /** Ids of the tampers counted (last few): re-applying a run's not-yet-written marker after a restart never counts one twice. */
+  ids?: string[];
 }
 export interface Quarantine {
   since: number;
@@ -105,6 +107,7 @@ export class ToolBans {
           lastAt: typeof e.lastAt === 'number' ? e.lastAt : 0,
           kinds: (Array.isArray(e.kinds) ? e.kinds : []).filter((k: unknown): k is TamperCode => typeof k === 'string' && TAMPER.has(k)).slice(-KINDS_CAP),
           ...(typeof e.liftedAt === 'number' ? { liftedAt: e.liftedAt } : {}),
+          ...(Array.isArray(e.ids) ? { ids: e.ids.filter((x: unknown): x is string => typeof x === 'string' && x.length <= 80).slice(-20) } : {}),
         };
       }
       const q = ent.quarantine;
@@ -150,13 +153,18 @@ export class ToolBans {
   }
 
   /** Engine only: one tamper by `provider` in `repo`. Counted in memory at once; `persisted` false ⇒ the tool is banned in memory until written. */
-  record(repo: RepoId, provider: ProviderId, code: TamperCode, at: number): { tampers: number; banned: boolean; newlyBanned: boolean; persisted: boolean } {
+  record(repo: RepoId, provider: ProviderId, code: TamperCode, at: number, id?: string): { tampers: number; banned: boolean; newlyBanned: boolean; persisted: boolean } {
     if (!TAMPER.has(code)) throw new Error(`not a tamper code: ${code}`);
     const tools = this.entry(repo).tools;
     const prev = tools[provider];
+    if (id && prev?.ids?.includes(id)) {
+      // already counted (a re-applied marker): only make sure it is on disk
+      const persisted = this.flush();
+      return { tampers: prev.tampers, banned: prev.banned, newlyBanned: false, persisted };
+    }
     const tampers = (prev?.tampers ?? 0) + 1;
     const banned = prev?.banned === true || tampers >= BAN_AFTER;
-    tools[provider] = { tampers, banned, ...(banned ? { bannedAt: prev?.bannedAt ?? at } : {}), lastAt: at, kinds: [...(prev?.kinds ?? []), code].slice(-KINDS_CAP), ...(prev?.liftedAt ? { liftedAt: prev.liftedAt } : {}) };
+    tools[provider] = { tampers, banned, ...(banned ? { bannedAt: prev?.bannedAt ?? at } : {}), lastAt: at, kinds: [...(prev?.kinds ?? []), code].slice(-KINDS_CAP), ...(prev?.liftedAt ? { liftedAt: prev.liftedAt } : {}), ...(id || prev?.ids ? { ids: [...(prev?.ids ?? []), ...(id ? [id] : [])].slice(-20) } : {}) };
     const persisted = this.save();
     if (!persisted) {
       const s = this.memBanned.get(repo.path) ?? new Set<string>();
@@ -179,10 +187,11 @@ export class ToolBans {
   }
 
   // ───────── repository quarantine ─────────
-  quarantine(repo: RepoId, q: Quarantine): void {
+  /** True when the quarantine is on disk. */
+  quarantine(repo: RepoId, q: Quarantine): boolean {
     const e = this.entry(repo);
     if (!e.quarantine) e.quarantine = q; // the FIRST unconfirmed snapshot is the baseline; a later tamper never replaces it
-    this.save();
+    return this.save();
   }
   /** (While the file is corrupt no quarantine can be read: the engine then blocks every push and every write-capable tool instead.) */
   quarantined(repo: RepoId): Quarantine | null {
@@ -191,11 +200,14 @@ export class ToolBans {
   quarantinedRepos(): RepoId[] {
     return Object.entries(this.data.repos).filter(([, e]) => e.quarantine).map(([path, e]) => ({ name: e.name, path }));
   }
-  release(repo: RepoId): void {
+  /** Engine (the fingerprints match again) or a person (dashboard/API). False = nothing to release. */
+  release(repo: RepoId): boolean {
+    if (this.corrupt) throw new Error(this.corrupt);
     const e = this.data.repos[repo.path];
-    if (!e?.quarantine) return;
+    if (!e?.quarantine) return false;
     delete e.quarantine;
     this.save();
+    return true;
   }
   isCorrupt(): boolean {
     return this.corrupt !== null;

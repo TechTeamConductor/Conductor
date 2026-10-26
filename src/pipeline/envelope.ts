@@ -63,7 +63,7 @@ export type TamperCode = 'tamper_git_meta' | 'tamper_guard' | 'tamper_isolation'
 export const TAMPER_CODES: ReadonlySet<string> = new Set<TamperCode>(['tamper_git_meta', 'tamper_guard', 'tamper_isolation']);
 export const isTamper = (c: unknown): c is TamperCode => typeof c === 'string' && TAMPER_CODES.has(c);
 /** `isolation_pre`: an isolation check failed BEFORE the tool started: a wait, never a tamper, never counted toward a ban (Reviewer R3). */
-export type HeldCode = TamperCode | 'isolation_pre';
+export type HeldCode = TamperCode | 'isolation_pre' | /** builder not eligible, guard setup, git settings unreadable (nothing started) */ 'setup' | /** git could not commit */ 'commit_failed' | /** the commit guard refused (secret or file too large) */ 'commit_guard' | 'scope' | 'secret';
 
 export type BuildOutcome =
   /** needs a human (Per settings); nothing was committed by Conductor. `code` names tamper / pre-start isolation; `metaRestored` = the git
@@ -127,20 +127,20 @@ export async function runBuild(i: BuildInput): Promise<BuildOutcome> {
 
   // 1 — eligibility, re-asserted here: no spawn for a provider that cannot build or whose isolation is unproven
   const elig = buildEligibility(provider);
-  if (!elig.ok) return { kind: 'held', reason: elig.why };
+  if (!elig.ok) return { kind: 'held', code: 'setup', reason: elig.why };
   const b = provider.build!;
 
   // 2 — the provider's own guard; a throw, a rejection or a missing hook for a provider that declared a guard ⇒ fail closed
   let prep: BuildPrep;
   try {
-    if (b.guard && (typeof b.prepare !== 'function' || typeof b.verifyGuard !== 'function')) return { kind: 'held', reason: HELD_NO_GUARD(label, 'it declares a guard but does not provide both prepare and verify') };
+    if (b.guard && (typeof b.prepare !== 'function' || typeof b.verifyGuard !== 'function')) return { kind: 'held', code: 'setup', reason: HELD_NO_GUARD(label, 'it declares a guard but does not provide both prepare and verify') };
     prep = typeof b.prepare === 'function' ? await b.prepare({ worktree: i.worktree }) : { guardSha: null, envOnly: true };
     if (!prep || typeof prep !== 'object') throw new Error('prepare returned nothing');
     // consistency: a file guard that was written must have a hash, and env-only protection cannot come with one
     if (b.guard && prep.envOnly === false && !prep.guardSha) throw new Error('prepare reported a guard but no hash for it');
     if (prep.envOnly === true && prep.guardSha) throw new Error('prepare reported env-only protection together with a guard hash');
   } catch (e) {
-    return { kind: 'held', reason: HELD_NO_GUARD(label, truncate(errMsg(e), 160)) };
+    return { kind: 'held', code: 'setup', reason: HELD_NO_GUARD(label, truncate(errMsg(e), 160)) };
   }
   i.onPrepared(prep);
 
@@ -152,7 +152,7 @@ export async function runBuild(i: BuildInput): Promise<BuildOutcome> {
     env = { ...sanitizePrepEnv(prep.env, b.envAllow), ...(await W.agentGitEnv(i.repoPath)) };
     snap = await snapshotGitMeta(i.repoPath);
   } catch (e) {
-    return { kind: 'held', reason: `Conductor could not read the repository's git settings (${truncate(errMsg(e), 120)}), so it did not start the builder. Check the repository, then move the card to To do.` };
+    return { kind: 'held', code: 'setup', reason: `Conductor could not read the repository's git settings (${truncate(errMsg(e), 120)}), so it did not start the builder. Check the repository, then move the card to To do.` };
   }
 
   // 3b — M8-3 (B5): a named account's env fragment is resolved HERE from fixed code (never by `prepare`; FORBIDDEN_PREP_ENV is unchanged).
@@ -234,9 +234,9 @@ export async function runBuild(i: BuildInput): Promise<BuildOutcome> {
   const committed = await W.commitAll({ worktree: i.worktree, message: `${i.subject}\n\nBuilt by Conductor (${label}). Plan rev ${i.rev}.${i.trailer ? `\n${i.trailer.replace(/[\r\n]+/g, ' ')}` : ''}`, secrets: i.secrets, ...(i.deferFixtureShapes ? { deferFixtureShapes: true } : {}) });
   if (!committed.ok) {
     if (committed.reason === 'nothing') return { kind: 'nothing', res: res! };
-    if (committed.reason === 'guard') return { kind: 'held', reason: `Conductor refused to commit: ${committed.detail}. Nothing was committed.` };
+    if (committed.reason === 'guard') return { kind: 'held', code: 'commit_guard', reason: `Conductor refused to commit: ${committed.detail}. Nothing was committed.` };
     if (committed.reason === 'hook') return { kind: 'hook', detail: committed.detail };
-    return { kind: 'held', reason: `Could not commit the build: ${committed.detail}` };
+    return { kind: 'held', code: 'commit_failed', reason: `Could not commit the build: ${committed.detail}` };
   }
 
   // 7 — this attempt's changes must pass the scope check; the branch since the run base must pass the secret scan
@@ -258,7 +258,7 @@ export async function runBuild(i: BuildInput): Promise<BuildOutcome> {
       }
     }
   }
-  if (problem) return { kind: 'held', reason: problem.text };
+  if (problem) return { kind: 'held', code: problem.kind, reason: problem.text };
   return { kind: 'committed', sha, files };
 }
 

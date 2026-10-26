@@ -29,11 +29,23 @@ export type RecoveryCode =
   | 'agent_reply' // S17: validation, turn limit or parse failures (switch)
   | 'verify_nothing' // S20 (switch)
   | 'no_gates' // S19 (switch)
-  | 'tamper' // D5: the git settings could not be shown to match the snapshot after a tamper (no agent runs in that card)
-  | 'unclassified'; // every other stop until A3 / B name it
+  | 'tamper' // D5: a tamper whose record, backup or repository quarantine is not settled yet (cheap checks only)
+  | 'integrity' // S1: the card description changed (R-fresh with the new text, every time, no cooldown)
+  | 'card_deleted' // S1: the card was deleted (the run is cancelled quietly)
+  | 'checkout' // S2: the current checkout could not be opened (e.g. detached): a wait
+  | 'install_failed' // S3: installing dependencies failed (3 waits, then the run goes on without the install)
+  | 'plan_blocked' // S4: the planner says it is blocked (re-plan: pick the safest assumption)
+  | 'plan_missing' // S5 (fresh)
+  | 'scope' // S6, S11 scope, S12, S29, S30 (fresh)
+  | 'backup_failed' // S8 (the folder is moved aside, then fresh)
+  | 'loop_limit' // S18 (fresh)
+  | 'setup' // S11: builder eligibility, guard setup, git settings unreadable, commit failed (git errors): a wait
+  | 'secret' // S7, S11 secret / commit guard, S12 secret: Slice B
+  | 'landing' // S13: landing onto the checkout failed: Slice C
+  | 'unclassified'; // a stop no call site named (fresh, the generic recovery)
 
 /** transient = R-wait (A1). The other classes are handled by later slices; until then they wait on a placeholder (see `PLACEHOLDER`). */
-export type RecoveryClass = 'transient' | 'switch' | 'fresh' | 'secret' | 'tamper' | 'unclassified';
+export type RecoveryClass = 'transient' | 'switch' | 'fresh' | 'secret' | 'ship' | 'tamper' | 'cancel';
 
 export interface RecoveryHistory {
   ts: number;
@@ -43,7 +55,7 @@ export interface RecoveryHistory {
   text: string;
 }
 
-export type Rung = 'wait' | 'switch';
+export type Rung = 'wait' | 'switch' | 'fresh';
 
 /** R-switch / D5: a tool this card must not use again for `role` ('build' = every write-capable role), and the tier it ran at. */
 export interface AvoidEntry {
@@ -58,10 +70,12 @@ export interface RunRecovery {
   class: RecoveryClass;
   /** The stage the card resumes at when the check passes (`none` when the stop had no runnable stage). */
   origin: NextStep;
-  /** Waits and failed checks on this card. Never reset by a restart, the resolver, a resume or a new stop; only a person's Retry resets it (N3). */
+  /** Waits and failed checks since the card last made progress (it drives the wait backoff only). Reset by progress and a person's Retry. */
   attempts: number;
-  /** Fresh starts used (R-fresh, A3). Always 0 in A1. */
+  /** Fresh starts done (R-fresh). Never reset except by a person's Retry; drives the cooldown and R-split (N3). */
   freshStarts: number;
+  /** When fresh starts happened (last few): the global "6 per hour across all cards" cap counts these, so it survives a restart (N3). */
+  freshAt?: number[];
   /** When the next cheap check runs (epoch ms). Mirrored in `pausedUntil`. */
   nextAt: number;
   /** When this wait began. */
@@ -111,7 +125,19 @@ const CLASS: Readonly<Record<RecoveryCode, RecoveryClass>> = Object.freeze({
   verify_nothing: 'switch',
   no_gates: 'switch',
   tamper: 'tamper',
-  unclassified: 'unclassified',
+  integrity: 'fresh',
+  card_deleted: 'cancel',
+  checkout: 'transient',
+  install_failed: 'transient',
+  plan_blocked: 'fresh',
+  plan_missing: 'fresh',
+  scope: 'fresh',
+  backup_failed: 'fresh',
+  loop_limit: 'fresh',
+  setup: 'transient',
+  secret: 'secret',
+  landing: 'ship',
+  unclassified: 'fresh',
 });
 
 const REASON: Readonly<Record<RecoveryCode, string>> = Object.freeze({
@@ -122,31 +148,111 @@ const REASON: Readonly<Record<RecoveryCode, string>> = Object.freeze({
   restart_guard: 'This card was restarted 5 times within an hour. Conductor waits an hour, then restarts it once by itself.',
   no_repo: 'No repository is set for this card. Conductor starts it as soon as its project has one.',
   resolver_cap: 'The Stuck resolver is at its hourly limit. Conductor waits, then tries this step again.',
-  run_limit: 'This card used its agent-run limit. It waits for the next recovery step.',
-  graph_failed: 'The task graph could not finish. It waits for the next recovery step.',
-  iteration_cap: 'The pipeline made no progress after many iterations. It waits for the next recovery step.',
-  crash_cap: 'Conductor hit an internal error four times on this card. It waits for the next recovery step.',
-  resolver_crash: 'Conductor stopped while the Stuck resolver was working on this card. It waits for the next recovery step.',
+  run_limit: 'This card used its agent-run limit. Conductor plans it again with a fresh budget.',
+  graph_failed: 'The task graph could not finish. Conductor plans it again.',
+  iteration_cap: 'The pipeline made no progress after many iterations. Conductor plans it again.',
+  crash_cap: 'Conductor hit an internal error four times on this card. Conductor plans it again.',
+  resolver_crash: 'Conductor stopped while the Stuck resolver was working on this card. Conductor plans it again.',
   isolation_pre: 'An isolation check failed before the tool started. Conductor checks again by itself.',
-  empty_build: 'The builder changed nothing. No other tool of the same or a stronger isolation can take this step, so it waits for the next recovery step.',
-  agent_failed: 'The tool failed twice. No other tool of the same or a stronger isolation can take this step, so it waits for the next recovery step.',
-  agent_reply: 'The tool kept giving unusable replies. No other tool of the same or a stronger isolation can take this step, so it waits for the next recovery step.',
-  verify_nothing: 'The verifier found nothing the builder can fix. No other tool of the same or a stronger isolation can take this step, so it waits for the next recovery step.',
-  no_gates: 'No reliable test gates for this repository. No other tool can take this step, so it waits for the next recovery step.',
-  tamper: 'A tool changed protected git or guard settings and Conductor could not confirm they are back as before. No agent runs on this card.',
-  unclassified: 'This stop has no automatic recovery step yet. The card waits without running agents.',
+  empty_build: 'The builder changed nothing, and no other tool of the same or a stronger isolation can take this step. Conductor plans it again.',
+  agent_failed: 'The tool failed twice, and no other tool of the same or a stronger isolation can take this step. Conductor plans it again.',
+  agent_reply: 'The tool kept giving unusable replies, and no other tool of the same or a stronger isolation can take this step. Conductor plans it again.',
+  verify_nothing: 'The verifier found nothing the builder can fix, and no other verifier of the same or a stronger isolation is available. Conductor plans it again.',
+  no_gates: 'No reliable test gates for this repository, and no other tool can take this step. Conductor plans it again.',
+  tamper: 'A tool changed protected git or guard settings. Conductor waits until that is recorded, backed up and the repository is confirmed clean. No agent runs on this card meanwhile.',
+  integrity: 'The card description changed. Conductor plans it again with the new text.',
+  card_deleted: 'The card was deleted. The run is stopped.',
+  checkout: 'The current checkout of the repository could not be opened (for example a detached HEAD). Conductor checks again by itself.',
+  install_failed: 'Installing dependencies failed. Conductor tries again by itself, and after three tries continues without the install.',
+  plan_blocked: 'The planner wanted a decision. Conductor plans it again and asks the planner to pick the safest assumption.',
+  plan_missing: 'The plan file is missing. Conductor plans it again.',
+  scope: 'The change touched files outside its plan. Conductor plans it again.',
+  backup_failed: 'Unfinished work could not be backed up. Conductor kept the folder aside and plans the card again.',
+  loop_limit: 'The build and verify loop used its budget. Conductor plans it again.',
+  setup: 'Conductor could not set up a safe build (git settings, the guard or the commit). It checks again by itself.',
+  secret: 'A secret-looking value was found. This card waits for the secret-removal step (not built yet: Slice B). No agent runs on it.',
+  landing: 'The change could not be landed on your checkout. This card waits for the landing step (not built yet: Slice C). No agent runs on it.',
+  unclassified: 'This step stopped. Conductor plans it again.',
 });
 
-// A3 PLACEHOLDER: every class other than `transient` waits here with a fixed reason once its own rung is spent. Its check never passes, so no
-// agent starts and the card is never parked. A2 added R-switch (agent quality, tried first) and D5 (tamper, handled at the build site); a
-// switch class with no candidate left, a tamper that could not be shown restored, and fresh/secret/unnamed stops wait here until A3 / B.
-export const PLACEHOLDER: ReadonlySet<RecoveryClass> = new Set<RecoveryClass>(['switch', 'fresh', 'secret', 'tamper', 'unclassified']);
+// SLICE B / SLICE C PLACEHOLDER (the only ones left after A3): a secret (Slice B: strip before landing, Ship-side exclusion) and a failed
+// landing (Slice C: S13, push to the fallback) wait here with a fixed reason. Their check never passes, so no agent starts and the card is
+// never parked. Every other class has its own rung: transient = R-wait, switch = R-switch then R-fresh, fresh = R-fresh (R-split from the
+// 2nd), tamper = D5, cancel = the run stops quietly.
+export const PLACEHOLDER: ReadonlySet<RecoveryClass> = new Set<RecoveryClass>(['secret', 'ship']);
+
+/** R-fresh cooldown before fresh start n (0-based): 0, 30 min, 2 h, 6 h, then 24 h repeating (N3). */
+export const COOLDOWN_MIN: readonly number[] = Object.freeze([0, 30, 120, 360, 1440]);
+export const cooldownFor = (freshStarts: number): number => COOLDOWN_MIN[Math.min(COOLDOWN_MIN.length - 1, Math.max(0, freshStarts))]! * 60_000;
+/** Fresh starts across ALL cards of this home per rolling hour; above it a fresh start waits (never stops) (N3). */
+export const GLOBAL_FRESH_PER_HOUR = 6;
+const FRESH_AT_CAP = 10;
+/** R-split: from the 2nd fresh start the planner is asked for a task graph of smaller tasks. */
+export const SPLIT_FROM = 1;
+
+/** Fresh starts in the last hour across `runs` (persisted on the run records, so a restart cannot raise the cap). */
+export function freshInLastHour(runs: readonly Pick<Run, 'recovery'>[], now: number): number[] {
+  return runs.flatMap((r) => r.recovery?.freshAt ?? []).filter((t) => now - t < 3_600_000).sort((a, b) => a - b);
+}
+
+/** The record after a fresh start was performed: one more fresh start (unless it was a description change), its time, the step in the history. */
+export function freshStarted(prev: RunRecovery | undefined, o: { now: number; counted: boolean; text: string; code: RecoveryCode }): RunRecovery {
+  const base = prev ?? enter(undefined, { code: o.code, origin: 'plan', reason: '', now: o.now, redact: (x) => x });
+  return {
+    ...base,
+    rung: 'fresh',
+    code: o.code,
+    class: classOf(o.code),
+    origin: 'plan',
+    freshStarts: base.freshStarts + (o.counted ? 1 : 0),
+    freshAt: [...(base.freshAt ?? []), o.now].slice(-FRESH_AT_CAP),
+    nextAt: o.now,
+    since: o.now,
+    lastReason: o.text,
+    placeholder: false,
+    history: [...base.history, { ts: o.now, rung: 'fresh' as const, code: o.code, text: o.text }].slice(-HISTORY_CAP),
+  };
+}
+
+/**
+ * The FIXED engine note for the next plan prompt (N5): never agent text. R-split from the 2nd fresh start; S4 asks for the safest assumption.
+ * The stop's own (redacted) text is handed over separately, inside the plan prompt's data fence.
+ */
+export function freshNote(code: RecoveryCode, n: number, split: boolean): string {
+  const lines = [`Conductor is planning this card again (fresh start ${n}). The previous attempt stopped: ${reasonFor(code)}`];
+  if (code === 'plan_blocked') lines.push('Do not block on a question. Pick the safest assumption, record it under assumptions, and reference any credential only by its environment or config name.');
+  if (split) lines.push('Split the work into a task graph (taskGraph.items) of smaller tasks that can each be built and tested on their own.');
+  return lines.join('\n');
+}
+
+/** The card made progress (a plan, a commit or a verified change): the wait backoff starts again from 2 minutes (Reviewer A1 note). */
+export function progressed(rec: RunRecovery | undefined): RunRecovery | undefined {
+  return rec && rec.attempts !== 0 ? { ...rec, attempts: 0 } : rec;
+}
 
 const RESUMABLE: ReadonlySet<NextStep> = new Set<NextStep>(['plan', 'plan_review', 'build', 'verify']);
 export const resumable = (s: NextStep | undefined): s is NextStep => !!s && RESUMABLE.has(s);
 
-export const classOf = (code: RecoveryCode): RecoveryClass => CLASS[code] ?? 'unclassified';
+export const classOf = (code: RecoveryCode): RecoveryClass => CLASS[code] ?? 'fresh';
 export const reasonFor = (code: RecoveryCode): string => REASON[code] ?? REASON.unclassified;
+
+/** The ladder code for an envelope `held` outcome (code constants only). Tamper and pre-start isolation are routed before this. */
+export function heldCode(code: string | undefined): RecoveryCode {
+  switch (code) {
+    case 'setup':
+    case 'commit_failed':
+      return 'setup';
+    case 'scope':
+      return 'scope';
+    case 'secret':
+    case 'commit_guard': // a secret-looking value or a file too large (SLICE B handles both: the commit guard's own refusal)
+      return 'secret';
+    case 'isolation_pre':
+      return 'isolation_pre';
+    default:
+      return 'unclassified';
+  }
+}
 
 /** One R-switch / D5 step on the ladder: the card continues at once (no wait), the tool is avoided, and the step is in the history. */
 export function stepped(prev: RunRecovery | undefined, o: { code: RecoveryCode; origin: NextStep; now: number; text: string; avoid?: AvoidEntry; redact: (s: string) => string }): RunRecovery {
@@ -211,8 +317,10 @@ export function switchStates(states: States, avoid: readonly AvoidEntry[] | unde
 }
 
 /** Delay before the check after `attempts` waits (1-based). */
-export function delayFor(code: RecoveryCode, attempts: number): number {
+export function delayFor(code: RecoveryCode, attempts: number, freshStarts = 0): number {
   if (code === 'restart_guard') return RESTART_GUARD_WAIT_MS;
+  if (code === 'integrity') return 0; // new input: planned again at once (the global cap still applies)
+  if (classOf(code) === 'fresh' || classOf(code) === 'switch') return cooldownFor(freshStarts);
   const i = Math.max(0, Math.min(BACKOFF_MIN.length - 1, attempts - 1));
   return BACKOFF_MIN[i]! * 60_000;
 }
@@ -232,9 +340,10 @@ export function enter(prev: RunRecovery | undefined, o: { code: RecoveryCode; or
   const attempts = (prev?.attempts ?? 0) + 1;
   const cls = classOf(o.code);
   const lastReason = o.redact(reasonFor(o.gate ?? o.code));
-  const nextAt = o.now + delayFor(o.gate ?? o.code, attempts);
+  const nextAt = o.now + delayFor(o.gate ?? o.code, attempts, prev?.freshStarts ?? 0);
+  const fresh = !o.gate && (cls === 'fresh' || cls === 'switch');
   return {
-    rung: 'wait',
+    rung: fresh ? 'fresh' : 'wait',
     code: o.code,
     class: cls,
     origin: o.origin,
@@ -248,6 +357,8 @@ export function enter(prev: RunRecovery | undefined, o: { code: RecoveryCode; or
     history: [...(prev?.history ?? []), { ts: o.now, rung: 'wait' as const, code: o.code, text: lastReason }].slice(-HISTORY_CAP),
     ...(o.code === 'restart_guard' && o.restart ? { restart: o.restart } : {}),
     ...(o.gate === 'resolver_cap' ? { gate: o.gate } : {}),
+    ...(prev?.avoid?.length ? { avoid: prev.avoid } : {}),
+    ...(prev?.freshAt?.length ? { freshAt: prev.freshAt } : {}),
   };
 }
 
@@ -260,7 +371,7 @@ export function ungate(rec: RunRecovery): RunRecovery {
 /** A check that did not pass: one more attempt, the next backoff step. */
 export function again(rec: RunRecovery, now: number): RunRecovery {
   const attempts = rec.attempts + 1;
-  return { ...rec, attempts, nextAt: now + delayFor(rec.gate ?? rec.code, attempts) };
+  return { ...rec, attempts, nextAt: now + delayFor(rec.gate ?? rec.code, attempts, rec.freshStarts) };
 }
 
 /** True while the card is waiting on the ladder (the scheduler never starts it). */
@@ -285,12 +396,13 @@ export function sanitizeRecovery(raw: unknown): RunRecovery | undefined {
     .map((a: any) => ({ role: a.role as AvoidEntry['role'], id: a.id as ProviderId, tier: a.tier as Tier }))
     .slice(-AVOID_CAP);
   return {
-    rung: x.rung === 'switch' ? 'switch' : 'wait',
+    rung: x.rung === 'switch' ? 'switch' : x.rung === 'fresh' ? 'fresh' : 'wait',
     code,
     class: cls,
     origin,
     attempts: Math.floor(attempts),
     freshStarts: Math.floor(num(x.freshStarts) ?? 0),
+    ...(Array.isArray(x.freshAt) ? { freshAt: (x.freshAt as unknown[]).filter((t): t is number => num(t) !== null).slice(-FRESH_AT_CAP) } : {}),
     nextAt,
     since: num(x.since) ?? nextAt,
     lastReason: reasonFor(gate ?? code),
@@ -298,7 +410,7 @@ export function sanitizeRecovery(raw: unknown): RunRecovery | undefined {
     placeholder: PLACEHOLDER.has(cls),
     history: (Array.isArray(x.history) ? x.history : [])
       .filter((h): h is Record<string, unknown> => !!h && typeof h === 'object' && typeof (h as any).code === 'string' && Object.hasOwn(CLASS, (h as any).code) && num((h as any).ts) !== null)
-      .map((h) => ({ ts: h.ts as number, rung: h.rung === 'switch' ? ('switch' as const) : ('wait' as const), code: h.code as RecoveryCode, text: reasonFor(h.code as RecoveryCode) }))
+      .map((h) => ({ ts: h.ts as number, rung: h.rung === 'switch' ? ('switch' as const) : h.rung === 'fresh' ? ('fresh' as const) : ('wait' as const), code: h.code as RecoveryCode, text: reasonFor(h.code as RecoveryCode) }))
       .slice(-HISTORY_CAP),
     ...(code === 'restart_guard' && x.restart && typeof x.restart === 'object' && typeof (x.restart as any).was === 'string' && STATUSES.has((x.restart as any).was)
       ? { restart: { was: (x.restart as any).was as RunStatus, ...(resumable((x.restart as any).origin) || (x.restart as any).origin === 'approval' ? { origin: (x.restart as any).origin as NextStep } : {}) } }

@@ -270,7 +270,8 @@ export interface Run {
   pausedUntil?: number;
   pauseReason?: string;
   parkedFrom?: RunStatus;
-  needsHuman?: { reason: string; origin: NextStep; at: number };
+  /** `code`: the Recovery-ladder code of the stop (set by code), so a switch to Complete auto can put an engine-made park back on its rung. */
+  needsHuman?: { reason: string; origin: NextStep; at: number; code?: string };
   unverified: boolean; // no gates, or gates unparseable for regressions
   unverifiedWhy?: string;
   guardEnvOnly: boolean; // the builder's own guard could not be written (e.g. a tracked .cursor/cli.json): protection is the git env alone
@@ -383,6 +384,14 @@ export interface Run {
   keptBuildFolders?: string[];
   /** D5: a tampered attempt whose backup failed; its folder is left untouched and the card waits until the backup works. */
   tamperBackupPending?: string;
+  /** S3 (Complete auto): installs that failed in a row; after 3 waits the run goes on without the install. */
+  installWaits?: number;
+  /** R-fresh / R-split: the fixed engine note for the next plan prompt (never agent text; cleared once the plan is written). */
+  freshNote?: string;
+  /** The resolver's look owed to a stop that waited behind the hourly-cap gate: run first in the next job (A3). */
+  pendingResolve?: { reason: string; origin: NextStep; code: string };
+  /** Security A2-4: a tamper record / quarantine that has not reached disk yet; re-applied at engine start until it has. */
+  pendingSafety?: { id: string; repo: string; provider: ProviderId; code: 'tamper_git_meta' | 'tamper_guard' | 'tamper_isolation'; fingerprint?: { config: [string, string[]][]; hooks: [string, string][] }; at: number };
 }
 
 export interface RunMove {
@@ -541,6 +550,8 @@ export interface AgentResult {
   exitCode: number | null;
   error?: string;
   errorKind?: 'limit' | 'auth' | 'max_turns' | 'timeout_idle' | 'timeout_hard' | 'aborted' | 'isolation' | 'spawn' | 'agent' | 'parse' | 'network';
+  /** Set by the adapter ONLY when no agent process ran (missing binary, spawn error, no provider to run): the attempt did no work (Security A3-1). */
+  notStarted?: true;
   limit?: LimitInfo;
   /** Deep Research: what the session actually fetched/searched, taken from the tool events (never from model text). */
   observed?: { read: string[]; listed: string[]; queries: string[] };
@@ -699,7 +710,7 @@ export interface ApiRunSummary {
   /** M8-4 (N3c): while `awaiting_approval`, the plan has risk-rule hits that need the per-card confirmation; `false` otherwise. */
   risky: boolean;
   /** Recovery ladder (Complete auto): present while the card waits on it ("Self-recovering"). Fixed sentences and counters only. */
-  recovery?: { rung: 'wait' | 'switch'; attempt: number; nextAt: number; lastReason: string; placeholder: boolean } | null;
+  recovery?: { rung: 'wait' | 'switch' | 'fresh'; attempt: number; nextAt: number; lastReason: string; placeholder: boolean } | null;
 }
 export interface ApiSession extends SessionRec {
   resumeCommand: string; // e.g. `cd '/path' && claude --resume <id>`
@@ -766,6 +777,8 @@ export interface ApiEngine {
   storageProblem?: string | null;
   /** D5 / A2: the tool-ban file cannot be read or written, or a repository is quarantined after an unconfirmed restore (one line each). */
   safetyProblems?: string[];
+  /** D5: how many (repository, tool) bans are in effect (the dashboard's Tool bans control lists them via GET /api/tool-bans). */
+  bannedTools?: number;
   /** The connectivity probe's last verdict is "offline" (M4). */
   offline?: boolean;
   paused: boolean;

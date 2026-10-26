@@ -45,16 +45,17 @@ test('C4 single task: one empty attempt is re-run with a static note, then conti
   }
 });
 
-test('C4 single task: two empty attempts park with the usual reason (A1: Complete auto waits on the Recovery ladder instead of parking)', async () => {
+test('C4 single task: two empty attempts stop with the usual reason (A3: R-fresh plans it again and the card finishes)', async () => {
   const h = await harness('complete-auto');
   try {
     h.scenario({ cursor: { '*': { build: [{ files: {} }, { files: {} }, writes('never.mjs')] } } });
     const key = h.issue('Empty twice');
     await h.settle();
     const r = h.run(key);
-    recovering(r);
     assert.match(r.recovery?.reason ?? '', /without changing any files/);
-    assert.equal(builds(h).length, 2);
+    assert.equal(r.recovery?.freshStarts, 1);
+    assert.equal(r.status, 'ready', 'after the fresh start the third build step wrote the file');
+    assert.equal(builds(h).length, 3);
   } finally {
     await h.cleanup();
   }
@@ -97,15 +98,17 @@ test('C4 graph: an empty attempt on a task is re-run once through retryOrFail, t
   }
 });
 
-test('C4 graph: a second empty attempt on the same task fails it (per task, not per card) (A1: Complete auto waits on the Recovery ladder instead of parking)', async () => {
+test('C4 graph: a second empty attempt on the same task fails it (per task, not per card); A3: the failed graph gets R-fresh', async () => {
   const h = await harness('complete-auto');
   try {
     const key = await graphRun(h, [{ files: {} }, { files: {} }, writes('t2.mjs')]);
     const r = h.run(key);
-    assert.equal(r.graph!.items[0]!.state, 'failed');
-    assert.equal(r.graph!.items[0]!.emptyRetries, 1);
-    recovering(r);
-    assert.equal(builds(h).length, 2, 'T1 twice, nothing after it');
+    const texts = r.history.map((l) => l.text);
+    const failedAt = texts.findIndex((t) => /^Task T1 failed/.test(t));
+    assert.ok(failedAt >= 0, 'T1 failed after its two empty attempts (per task)');
+    assert.ok(texts.slice(0, failedAt).filter((t) => /task T1 gets another attempt/.test(t)).length === 1, 'one re-run of T1 before it failed');
+    assert.ok(texts.slice(failedAt).some((t) => /^R-fresh: planning again/.test(t)), 'A3: the failed graph gets R-fresh');
+    assert.notEqual(r.status, 'needs_human');
   } finally {
     await h.cleanup();
   }

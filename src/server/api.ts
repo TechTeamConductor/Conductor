@@ -96,7 +96,7 @@ const KEY_RE = /^[A-Za-z][A-Za-z0-9]{0,15}-\d{1,9}$/;
 const log = logger('api');
 /** M8-4 §2.3/N8: the static confirmation text for turning Complete auto on (names every forced hold). */
 const COMPLETE_AUTO_CONFIRM =
-  'Complete auto approves and builds plans without asking you and moves work to the next account, then the next tool in the job\'s list, at a usage limit. This includes large changes, protected files, plans with more than 8 tasks, imports, Ask and research results, and designed work. Switching it on also approves the plans already waiting that Per settings would let you approve in bulk (no safety hold, no unverified source, no risky step, not replaced) and starts building them; the others keep waiting. The checks (tests, protected-file and secret scans) run on this machine after every build. A credential-shaped string that appears only in a test or fixture file is rewritten once automatically; secret file names and secrets in other files still stop for you, except that when the push scan flags a file this card added, Complete auto may leave that file out of the push; your local branch keeps it, and the card tells you. Complete auto also pushes finished work without asking you: to the branch currently checked out in each repository, on that repository\'s push remote, as your own git identity with the ticket key in the commit subject. Only commits Conductor made are pushed, after the secret and protected-file scans pass. The builder agent itself never pushes, and nothing is pushed to the default branch, a protected name (main, master, develop, release...) or by force; if the checked-out branch cannot be used, Conductor pushes to its own conductor/ branch instead. Pushed work is visible to everyone with access to the remote. To turn pushing off, leave Complete auto. Complete auto is the default for new installs; you can switch to Per settings at any time. Accepting this confirm is the one-time push consent: nothing is pushed until you do. Send "confirm": true.';
+  'Complete auto approves and builds plans without asking you and moves work to the next account, then the next tool in the job\'s list, at a usage limit. This includes large changes, protected files, plans with more than 8 tasks, imports, Ask and research results, and designed work. While it is on, every plan that is waiting for approval is approved automatically and built, including untrusted, risky and held ones, and no stop waits for you: Conductor waits and checks again, switches to another tool, or plans the card again by itself. The checks (tests, protected-file and secret scans) run on this machine after every build. A credential-shaped string that appears only in a test or fixture file is rewritten once automatically; secret file names and secrets in other files still stop for you, except that when the push scan flags a file this card added, Complete auto may leave that file out of the push; your local branch keeps it, and the card tells you. Complete auto also pushes finished work without asking you: to the branch currently checked out in each repository, on that repository\'s push remote, as your own git identity with the ticket key in the commit subject. Only commits Conductor made are pushed, after the secret and protected-file scans pass. The builder agent itself never pushes, and nothing is pushed to the default branch, a protected name (main, master, develop, release...) or by force; if the checked-out branch cannot be used, Conductor pushes to its own conductor/ branch instead. Pushed work is visible to everyone with access to the remote. To turn pushing off, leave Complete auto. Complete auto is the default for new installs; you can switch to Per settings at any time. Accepting this confirm is the one-time push consent: nothing is pushed until you do. Send "confirm": true.';
 /** Static confirmation for changing where or as whom Conductor pushes (the push remote, the developer identity). */
 const AUTO_PUSH_CONFIRM =
   'This changes where or as whom Conductor pushes finished work while Complete auto is on: the remote it pushes to, or the git name and email it signs with. Only commits Conductor made are pushed, after the secret and protected-file scans pass; the builder agent itself never pushes, and nothing is pushed to the default branch. Pushed work can be seen by everyone with access to that remote. Send "confirm": true.';
@@ -223,6 +223,7 @@ export class Api {
         ignored: st.ignored,
         storageProblem: st.storageProblem,
         safetyProblems: st.safetyProblems ?? [],
+        bannedTools: st.bannedTools ?? 0,
         runMode: cfg.pipeline.runMode,
         runModeChangedAt: cfg.pipeline.runModeChangedAt ?? null,
         pushEffective: effectiveShip(cfg),
@@ -737,12 +738,19 @@ export class Api {
     }
 
     // D5 tool bans: a person's view and lift (strict body; the same loopback, Host/Origin and CSRF checks as every mutation)
-    if (method === 'GET' && path === '/api/tool-bans') return { json: { bans: this.d.engine.toolBans() } };
+    if (method === 'GET' && path === '/api/tool-bans') return { json: { bans: this.d.engine.toolBans(), quarantines: this.d.engine.quarantines() } };
     if (method === 'POST' && path === '/api/tool-bans/lift') {
       if (!body || typeof body !== 'object' || Object.keys(body).some((k) => k !== 'repo' && k !== 'provider') || typeof body.repo !== 'string' || typeof body.provider !== 'string') {
         throw new ApiFail(400, 'bad_request', 'Send {"repo": "<repository name>", "provider": "<tool id>"}.');
       }
       this.d.engine.liftToolBan(body.repo, body.provider as ProviderId);
+      return { json: { ok: true } };
+    }
+    if (method === 'POST' && path === '/api/tool-bans/release') {
+      if (!body || typeof body !== 'object' || Object.keys(body).some((k) => k !== 'repo') || typeof body.repo !== 'string') {
+        throw new ApiFail(400, 'bad_request', 'Send {"repo": "<repository name>"}.');
+      }
+      this.d.engine.releaseQuarantine(body.repo);
       return { json: { ok: true } };
     }
     if (method === 'POST' && path === '/api/engine/pause') {

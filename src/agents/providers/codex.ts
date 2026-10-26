@@ -278,7 +278,7 @@ export async function runCodexReadOnly(call: CodexCall): Promise<AgentResult> {
       }
       const finalText = lastMessage.trim() || fold.finalText;
       const base: AgentResult = { ok: false, text: truncate(redact(finalText, secrets), 20000), sessionId: fold.sessionId, exitCode: proc.code };
-      if (proc.spawnError) return { ...base, errorKind: 'spawn', error: `could not start codex: ${truncate(redact(proc.spawnError, secrets), 300)}` };
+      if (proc.spawnError) return { ...base, errorKind: 'spawn', notStarted: true, error: `could not start codex: ${truncate(redact(proc.spawnError, secrets), 300)}` };
       if (proc.aborted) return { ...base, errorKind: 'aborted', error: 'aborted' };
       if (proc.timedOut) return { ...base, errorKind: proc.timedOut === 'idle' ? 'timeout_idle' : 'timeout_hard', error: `codex timed out (${proc.timedOut})` };
       const failure = classifyCodexFailure(fold, proc.code, proc.stderrTail);
@@ -372,7 +372,7 @@ export function codexProvider(d0: ProviderDeps): Provider {
     async runReadOnly(req: ReadOnlyRunReq) {
       const cfg = d.getConfig();
       const bin = resolveBin(cfg.agents.codex.bin);
-      if (!bin) return { ok: false, text: '', exitCode: null, errorKind: 'spawn' as const, error: `Codex CLI "${cfg.agents.codex.bin}" not found. Install it (npm i -g @openai/codex), then sign in to Conductor's private home (see docs/TROUBLESHOOTING.md).` };
+      if (!bin) return { ok: false, text: '', exitCode: null, errorKind: 'spawn' as const, notStarted: true, error: `Codex CLI "${cfg.agents.codex.bin}" not found. Install it (npm i -g @openai/codex), then sign in to Conductor's private home (see docs/TROUBLESHOOTING.md).` };
       const key = req.stage === 'plan' ? 'plan' : req.stage === 'plan_review' ? 'review' : 'verify';
       const sel = req.sel && req.sel.tool === 'codex' ? req.sel : toolDefaultResolved(cfg, 'codex'); // a selection for another tool is never applied here (CR-N2)
       return runCodexReadOnly({

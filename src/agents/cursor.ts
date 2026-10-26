@@ -149,7 +149,7 @@ export async function runCursor(call: CursorCall): Promise<AgentResult> {
     model,
     exitCode: proc.code,
   };
-  if (proc.spawnError) return { ...base, errorKind: 'spawn', error: `could not start agent: ${proc.spawnError}` };
+  if (proc.spawnError) return { ...base, errorKind: 'spawn', notStarted: true, error: `could not start agent: ${proc.spawnError}` };
   if (proc.aborted) return { ...base, errorKind: 'aborted', error: 'aborted' };
   if (proc.timedOut) return { ...base, errorKind: proc.timedOut === 'idle' ? 'timeout_idle' : 'timeout_hard', error: `cursor agent timed out (${proc.timedOut})` };
 

@@ -88,6 +88,9 @@ export function effectiveResolve(cfg: Config, run?: { resolverUsed?: number }): 
  */
 export const effectiveRecovery = (cfg: Config): boolean => isCompleteAuto(cfg);
 
+/** S19 (no-human-stops): `noGates: 'block'` acts as `warn` in Complete auto (the change is pushed marked unverified); Per settings as stored. */
+export const effectiveNoGates = (cfg: Config): 'warn' | 'block' => (isCompleteAuto(cfg) ? 'warn' : cfg.pipeline.noGates === 'block' ? 'block' : 'warn');
+
 export interface ApprovalInput {
   plan: Plan;
   policy: Policy;

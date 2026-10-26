@@ -190,12 +190,12 @@ export class Agents {
     if (!r.ok) {
       const none = { text: '', exitCode: null, agent: head } as const;
       if (r.kind === 'paused') return { ok: false, ...none, agent: r.provider, account: r.account, errorKind: 'limit', error: r.reason, limit: { provider: r.provider, account: r.account, resetsAt: r.pauseUntil, message: r.reason } };
-      return { ok: false, ...none, errorKind: 'spawn', error: r.reason };
+      return { ok: false, ...none, errorKind: 'spawn', notStarted: true, error: r.reason };
     }
     if (req.onlyProviders) {
       const only = req.onlyProviders;
       r.candidates = r.candidates.filter((c) => only.includes(c.id));
-      if (!r.candidates.length) return { ok: false, text: '', exitCode: null, agent: head, errorKind: 'spawn', error: `This step can only run on ${only.map((id) => providerLabel(id)).join(' or ')}, and none of them is available for it.` };
+      if (!r.candidates.length) return { ok: false, text: '', exitCode: null, agent: head, errorKind: 'spawn', notStarted: true, error: `This step can only run on ${only.map((id) => providerLabel(id)).join(' or ')}, and none of them is available for it.` };
     }
     const hops: Hop[] = [];
     let moved: AgentOutcome['moved'];
@@ -244,7 +244,7 @@ export class Agents {
       }
     }
     /* unreachable: the loop always returns on the last candidate */
-    return { ok: false, text: '', exitCode: null, errorKind: 'spawn', error: 'no provider ran', agent: head };
+    return { ok: false, text: '', exitCode: null, errorKind: 'spawn', notStarted: true, error: 'no provider ran', agent: head };
   }
 }
 

@@ -275,7 +275,7 @@ test('T4: crash-adopt with a .techteam/ file passes; with a .github file it hold
   }
 });
 
-test('T5: the once-per-run scope heal is spent, so the second listed-protected violation holds (A1: Complete auto waits on the Recovery ladder instead of parking)', async () => {
+test('T5: the once-per-run scope heal is spent, so the second listed-protected violation stops the attempt (A3: R-fresh plans it again with renewed heal budgets)', async () => {
   const h = await harness('complete-auto');
   try {
     const fail = { verdict: 'fail', summary: 'One problem.', bugs: [{ title: 'Fix the value', severity: 'major', file: FEATURE, evidence: 'wrong' }] };
@@ -286,9 +286,11 @@ test('T5: the once-per-run scope heal is spent, so the second listed-protected v
     const key = h.issue('CI twice');
     await h.settle();
     const r = h.run(key);
-    recovering(r);
-    assert.equal(r.scopeRevertsUsed, 1);
     assert.match(r.recovery!.reason, /protected files even though the plan listed them: \.github\/workflows\/x\.yml/);
+    assert.equal(r.recovery!.code, 'scope');
+    assert.equal(r.recovery!.freshStarts, 1, 'one fresh start');
+    assert.ok(lines(h, key).some((l) => /^R-fresh: planning again \(fresh start 1\)/.test(l)));
+    assert.notEqual(r.status, 'needs_human');
   } finally {
     await h.cleanup();
   }
@@ -313,7 +315,7 @@ test('T6: at the run limit the REAL resolver call runs, extend_budget{runs} appl
   }
 });
 
-test('T6: the resolver call at the run limit is bounded by RESOLVER_MAX_AGENT_RUNS, and a model that never answers parks the card (A1: Complete auto waits on the Recovery ladder instead of parking)', async () => {
+test('T6: the resolver call at the run limit is bounded by RESOLVER_MAX_AGENT_RUNS, and a model that never answers leaves the card to R-fresh, which never renews the resolver quota (N4)', async () => {
   const h = await harness('complete-auto', { config: (c) => void (c.pipeline.maxAgentRunsPerIssue = 2) });
   try {
     h.scenario({ claude: { '*': { resolver: [{ raw: { note: 'not an action' } }] } } });
@@ -322,10 +324,11 @@ test('T6: the resolver call at the run limit is bounded by RESOLVER_MAX_AGENT_RU
     const key = h.issue('Tight budget');
     await h.settle();
     const r = h.run(key);
-    recovering(r);
-    assert.equal(resolverCalls(h).length, 1, 'the corrective second attempt is refused by the resolver quota');
-    assert.equal(r.agentRuns, 3, 'limit + 1');
+    assert.notEqual(r.status, 'needs_human');
+    assert.equal(resolverCalls(h).length, 1, 'the corrective second attempt is refused by the resolver quota, and the fresh start never renews it');
+    assert.ok((r.resolverRuns ?? 0) >= 4, 'N4: the resolver quota is a lifetime limit per card');
     assert.equal(r.resolverExtended, undefined);
+    assert.ok(lines(h, key).some((l) => /^R-fresh: planning again/.test(l)));
   } finally {
     await h.cleanup();
   }
@@ -347,10 +350,12 @@ test('T6 / code review R2: a task-graph item at the run limit names its cause, s
     await h.settle();
     const r = h.run(key);
     assert.ok(set);
-    assert.equal(resolverCalls(h).length, 1, 'the graph stop reached the resolver (explicit run_limit cause)');
-    assert.equal(r.resolverRounds?.[0], 'run_limit:build');
+    assert.equal(r.resolverRounds?.[0], 'run_limit:build', 'the graph stop reached the resolver (explicit run_limit cause)');
     assert.deepEqual(r.resolverExtended, { runs: 2 });
-    assert.deepEqual(r.graph!.items.map((i) => i.state), ['done', 'done'], 'T2 was built with the extension');
+    assert.ok(lines(h, key).some((l) => /^Task T2 done/.test(l)), 'T2 was built with the extension');
+    // A3: the later verify run-limit stop gets R-fresh; the once-per-card extension is never renewed (N4)
+    assert.ok(lines(h, key).some((l) => /^R-fresh: planning again/.test(l)));
+    assert.equal(lines(h, key).filter((l) => /^Resolver \(run_limit\): 2 more agent runs, once/.test(l)).length, 1);
   } finally {
     await h.cleanup();
   }
@@ -523,7 +528,7 @@ test('T10 / C4: a description change before anything is built re-plans once with
   }
 });
 
-test('T10 / C4: a second change holds; a change after something was built (verify) holds; a deleted card holds (A1: Complete auto waits on the Recovery ladder instead of parking)', async () => {
+test('T10 / C4 (A3 S1): a second description change and a change after a build get R-fresh with the new text, every time; a deleted card is cancelled quietly', async () => {
   const h = await harness('complete-auto');
   try {
     let edits = 0;
@@ -536,9 +541,10 @@ test('T10 / C4: a second change holds; a change after something was built (verif
     const key = h.issue('Edited twice');
     await h.settle();
     assert.equal(edits, 2);
-    recovering(h.run(key));
-    assert.equal(h.run(key).integrityReplans, 1);
+    assert.equal(h.run(key).status, 'ready');
+    assert.equal(h.run(key).description, 'text 2', 'planned again with the new text');
     assert.match(h.run(key).recovery!.reason, /description changed/);
+    assert.equal(h.run(key).recovery!.freshStarts, 0, 'a description change is new input: it does not count toward the cooldown');
   } finally {
     await h.cleanup();
   }
@@ -554,8 +560,9 @@ test('T10 / C4: a second change holds; a change after something was built (verif
     const key = v.issue('Edited after build');
     await v.settle();
     assert.ok(edited);
-    recovering(v.run(key));
-    assert.equal(v.run(key).integrityReplans, undefined, 'something was built: no automatic re-plan');
+    assert.equal(v.run(key).status, 'ready');
+    assert.equal(v.run(key).description, 'changed after the build');
+    assert.ok(v.run(key).history.some((l) => /^R-fresh: planning again/.test(l.text)), 'after a build: R-fresh on the current branch tip');
   } finally {
     await v.cleanup();
   }
@@ -565,9 +572,9 @@ test('T10 / C4: a second change holds; a change after something was built (verif
     await d.settle();
     d.store.update(key, (r) => { r.status = 'running'; r.next = 'build'; r.commitSha = undefined; r.itemId = 'missing-card-id'; });
     await (d.engine as any).stages.build(key);
-    recovering(d.run(key));
-    assert.match(d.run(key).recovery!.reason, /no longer exists/);
-    assert.equal(d.run(key).integrityReplans, undefined);
+    assert.equal(d.run(key).status, 'aborted', 'cancelled quietly');
+    assert.equal(d.run(key).needsHuman, undefined);
+    assert.ok(d.run(key).history.some((l) => l.text === 'The card was removed from the board — stopped'));
   } finally {
     await d.cleanup();
   }

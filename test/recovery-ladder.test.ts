@@ -45,7 +45,10 @@ test('A1 unit (N2): the class comes from codes only — reason wording never mak
   assert.equal(Rec.codeFor(undefined, 'no_repo'), 'no_repo');
   assert.equal(Rec.codeFor('bogus' as any, undefined), 'unclassified');
   for (const c of ['no_route', 'agent_start', 'limit_cap', 'offline_cap', 'restart_guard', 'no_repo', 'resolver_cap'] as const) assert.equal(Rec.classOf(c), 'transient');
-  for (const c of ['run_limit', 'graph_failed', 'iteration_cap', 'crash_cap', 'resolver_crash', 'unclassified'] as const) assert.ok(Rec.PLACEHOLDER.has(Rec.classOf(c)), c);
+  // A3: every fresh-class stop has its rung (R-fresh); only Slice B (secrets) and Slice C (landing) keep a placeholder
+  for (const c of ['run_limit', 'graph_failed', 'iteration_cap', 'crash_cap', 'resolver_crash', 'unclassified'] as const) assert.equal(Rec.classOf(c), 'fresh', c);
+  for (const c of ['secret', 'landing'] as const) assert.ok(Rec.PLACEHOLDER.has(Rec.classOf(c)), c);
+  assert.deepEqual([...Rec.PLACEHOLDER].sort(), ['secret', 'ship']);
 });
 
 test('A1 unit (C10, N3): history is capped at 20 fixed sentences; attempts only grow; reasons are redacted', () => {
@@ -70,7 +73,7 @@ test('A1 schema (C10): run records are v4; v3 → v4 drops a damaged recovery an
   // a waiting run whose record is unusable still never starts without a check: it gets a placeholder record due at its pausedUntil
   const w = migrateRunV3ToV4({ key: 'A-1', schemaVersion: 3, status: 'paused', pauseKind: 'recovery', pausedUntil: 77, next: 'build', recovery: { bad: true } });
   assert.equal(w.recovery.code, 'unclassified');
-  assert.equal(w.recovery.placeholder, true);
+  assert.equal(w.recovery.class, 'fresh', 'A3: an unnamed stop gets R-fresh (after its check), never a dead end');
   assert.equal(w.recovery.nextAt, 77);
 });
 
@@ -208,29 +211,30 @@ test('A1: switching Complete auto off parks a waiting card at its next tick, wit
   }
 });
 
-test('A1 (A2/A3 placeholder): switch, fresh, secret, tamper and unnamed stops land on a scheduled wait, never needs_human, and never run an agent', async () => {
+test('A1/A3: only Slice B (secret) and Slice C (landing) keep a placeholder — it is a scheduled wait, never needs_human, and never runs an agent; an unnamed stop gets R-fresh', async () => {
   const clock = new TestClock(3_000_000);
   const h = await harness('complete-auto', { clock });
   try {
-    const key = await stopAt(h, undefined, 'The builder tampered with the no-push guard (x). It printed: usage limit reached, please sign in.');
-    const rec = recovering(h.run(key), 'unclassified');
+    const key = await stopAt(h, 'secret', 'Conductor refused to commit: secret-looking content. It printed: usage limit reached, please sign in.');
+    const rec = recovering(h.run(key), 'secret');
     assert.equal(rec.placeholder, true, 'N2: limit/sign-in wording in the reason never makes it transient');
-    assert.equal(rec.lastReason, Rec.reasonFor('unclassified'));
+    assert.equal(rec.lastReason, Rec.reasonFor('secret'));
+    assert.match(rec.lastReason, /Slice B/);
     // C10: the stored stop text is redacted before it is persisted
-    await stages(h).toNeedsHuman(key, 'leaked ghp_abcdefghijklmnopqrstuvwxyz0123456789AB in the output', 'build');
+    await stages(h).toNeedsHuman(key, 'leaked ghp_abcdefghijklmnopqrstuvwxyz0123456789AB in the output', 'build', undefined, undefined, 'secret');
     assert.doesNotMatch(JSON.stringify(h.run(key).recovery), /ghp_/);
     assert.doesNotMatch(readFileSync(join(h.home, 'runs', key, 'run.json'), 'utf8'), /ghp_abcdefghijklmnopqrstuvwxyz/);
     const spawned = agentCalls(h);
     for (let i = 0; i < 6; i++) { clock.advance(61 * MIN); await h.engine.tick(); await h.engine.idle(); }
-    recovering(h.run(key), 'unclassified');
-    assert.equal(agentCalls(h), spawned);
-    // the engine's own capped stops carry their code
-    await stages(h).toNeedsHuman(key, 'The pipeline made no progress after many iterations — stopping to protect your quota.', 'build', undefined, 'human_hold', 'iteration_cap');
-    assert.equal(recovering(h.run(key), 'iteration_cap').class, 'fresh');
+    recovering(h.run(key), 'secret');
+    assert.equal(agentCalls(h), spawned, 'no agent during a Slice B placeholder');
+    await stages(h).toNeedsHuman(key, 'The merge onto your checkout failed.', 'build', undefined, undefined, 'landing');
+    assert.match(recovering(h.run(key), 'landing').lastReason, /Slice C/);
+    // the engine's own capped stops carry their code and get R-fresh
     await stages(h).toNeedsHuman(key, 'This card has used its limit of 2 agent runs.', 'build', undefined, 'run_limit');
-    assert.equal(recovering(h.run(key), 'run_limit').placeholder, true);
-    // a person's Retry is the way out of a placeholder, and it resets the ladder. It retries like the stuck card it replaces:
-    // the ladder's stage again, keeping the commits Conductor already landed (Ship's recorded set)
+    assert.equal(recovering(h.run(key), 'run_limit').class, 'fresh');
+    assert.equal(h.run(key).recovery!.placeholder, false);
+    // a person's Retry still resets the ladder and retries like the stuck card it replaces (the commits Conductor landed are kept)
     const landed = h.run(key).commitSha;
     assert.ok(landed);
     await h.engine.retry(key);
@@ -332,6 +336,10 @@ test('A1: the resolver\'s hourly cap gates a transient stop; once it clears, the
     await h.engine.tick();
     recovering(h.run(key), 'no_route');
     clock.advance(61 * MIN);
+    for (let i = 0; i < 3; i++) { await h.engine.tick(); await h.engine.idle(); } // A3: the resolver's look first (it declines here)
+    assert.ok(h.run(key).history.some((l) => /the Stuck resolver is available again and looks at this stop first/.test(l.text)));
+    recovering(h.run(key), 'no_route');
+    clock.advance(16 * MIN); // then the stop's own check passes (third wait: 15 minutes)
     await h.settle();
     assert.equal(h.run(key).status, 'ready');
   } finally {
@@ -423,13 +431,13 @@ test('A1 (Security A1-1, mutation-checked; updated for A2 D5): a builder that ta
 });
 
 // ───────────────────────────── code review A1-1: the hourly cap is a gate, never the stop's code ─────────────────────────────
-test('A1 (code review A1-1): an unclassified, secret or isolation stop under the resolver\'s hourly cap keeps its own code and never starts an agent once the cap clears', async () => {
-  const reasons = [
-    'The verifier did not pass this change, but found nothing the builder can fix: x', // unclassified
-    'Conductor refused to commit: secret-looking content in added lines: src/x.mjs. Nothing was committed.', // secret
-    'Isolation check failed: a planted settings file', // isolation (read-only stop, no code)
+test('A1 (code review A1-1; A3 update): a stop under the resolver\'s hourly cap keeps its own code; once the cap clears it gets its resolver look, then its own rung (a secret stays on the Slice B placeholder and no builder runs)', async () => {
+  const cases: [string, Rec.RecoveryCode | undefined, Rec.RecoveryCode][] = [
+    ['Conductor refused to commit: secret-looking content in added lines: src/x.mjs. Nothing was committed.', 'secret', 'secret'],
+    ['The verifier did not pass this change, but found nothing the builder can fix: x', undefined, 'unclassified'],
+    ['Isolation check failed: a planted settings file', undefined, 'unclassified'],
   ];
-  for (const reason of reasons) {
+  for (const [reason, code, want] of cases) {
     const clock = new TestClock(9_000_000);
     const h = await harness('complete-auto', { clock });
     try {
@@ -438,21 +446,26 @@ test('A1 (code review A1-1): an unclassified, secret or isolation stop under the
       const hits: number[] = stages(h).resolverHits;
       for (let i = 0; i < 12; i++) hits.push(clock.now());
       h.store.update(key, (r) => { r.status = 'running'; r.next = 'verify'; });
-      await stages(h).toNeedsHuman(key, reason, 'verify');
-      const rec = recovering(h.run(key), 'unclassified', reason);
+      await stages(h).toNeedsHuman(key, reason, 'verify', undefined, undefined, code);
+      const rec = recovering(h.run(key), want, reason);
       assert.equal(rec.gate, 'resolver_cap');
-      assert.equal(rec.placeholder, true, 'the stop keeps its own (placeholder) class');
       assert.equal(rec.lastReason, Rec.reasonFor('resolver_cap'));
-      const spawned = agentCalls(h);
+      const before = h.calls().filter((c) => c.stage === 'resolver').length;
+      const buildsBefore = h.calls().filter((c) => c.who === 'cursor' && c.stage === 'build').length;
       clock.advance(3 * MIN);
       await h.engine.tick();
-      assert.equal(recovering(h.run(key), 'unclassified').gate, 'resolver_cap', 'still capped');
+      assert.equal(recovering(h.run(key), want).gate, 'resolver_cap', 'still capped: nothing runs');
+      assert.equal(h.calls().filter((c) => c.stage === 'resolver').length, before);
       clock.advance(61 * MIN); // the cap clears
-      for (let i = 0; i < 6; i++) { await h.engine.tick(); await h.engine.idle(); clock.advance(61 * MIN); }
-      const after = recovering(h.run(key), 'unclassified');
-      assert.equal(after.gate, undefined, 'the gate is dropped once the cap clears');
-      assert.equal(after.lastReason, Rec.reasonFor('unclassified'));
-      assert.equal(agentCalls(h), spawned, 'no agent ever started');
+      for (let i = 0; i < 4; i++) { await h.engine.tick(); await h.engine.idle(); }
+      assert.ok(h.calls().filter((c) => c.stage === 'resolver').length > before, 'the stop got its resolver look');
+      const r = h.run(key);
+      if (want === 'secret') {
+        assert.equal(recovering(r, 'secret').gate, undefined);
+        assert.equal(h.calls().filter((c) => c.who === 'cursor' && c.stage === 'build').length, buildsBefore, 'no builder for a Slice B placeholder');
+      } else {
+        assert.ok(r.history.some((l) => /^R-fresh: planning again/.test(l.text)), 'an unnamed stop gets R-fresh after the resolver declined');
+      }
     } finally {
       await h.cleanup();
     }
@@ -463,7 +476,7 @@ test('A1 (code review A1-1): an unclassified, secret or isolation stop under the
 test('A1 (code review A1-2): a placeholder wait says a person\'s Retry is needed for now; self-recovering cards are left out of the "needs you" count and highlight', async () => {
   const h = await harness('complete-auto');
   try {
-    const key = await stopAt(h, undefined, 'stopped');
+    const key = await stopAt(h, 'secret', 'stopped');
     const s = toSummary(h.run(key), h.cfg, Date.now());
     assert.equal(s.recovery!.placeholder, true);
     assert.match(s.activity, /a person's Retry is needed for now/);

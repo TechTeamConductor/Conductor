@@ -93,7 +93,7 @@ test('no gates: the result stays visibly unverified', async () => {
   }
 });
 
-test('empty diff at verify goes back to Building once (Complete auto), then stuck (A1: Complete auto waits on the Recovery ladder instead of parking)', async () => {
+test('empty diff at verify goes back to Building once (Complete auto), then stops (A3: R-fresh, bounded by its cooldown; never needs_human)', async () => {
   const h = await makeHarness({ gates: false, config: (c) => void (c.pipeline.runMode = 'complete-auto') });
   try {
     const calls = () => h.calls().filter((c) => c.who === 'cursor' && c.stage === 'build').length;
@@ -102,9 +102,11 @@ test('empty diff at verify goes back to Building once (Complete auto), then stuc
     const key = h.issue('Nothing');
     await h.settle();
     const run = h.run(key);
-    recovering(run);
-    assert.ok((run.emptyRetries ?? 0) <= 1);
-    assert.ok(calls() <= 2);
+    const rec = recovering(run); // the fake never writes a file: after fresh starts it waits for the cooldown
+    assert.ok(rec.freshStarts >= 1);
+    assert.ok(rec.nextAt > Date.now() - 1000);
+    assert.equal(run.needsHuman, undefined);
+    assert.ok(calls() <= 2 * (rec.freshStarts + 1), 'bounded: at most two builds per attempt');
   } finally {
     await h.cleanup();
   }

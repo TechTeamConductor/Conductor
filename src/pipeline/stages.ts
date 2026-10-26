@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import type {
   AgentResult, Bug, BugRec, GateComparison, GateDef, GateResult, GateRun, ItemRun, LimitInfo, NextStep, Plan,
   PlanReview, RepoConfig, Run, SessionRec, StageName, Verdict,
@@ -20,13 +21,13 @@ import type { StageKey } from '../board/lanes.ts';
 import type { WorkItem } from '../board/index.ts';
 import { Effects } from './effects.ts';
 import { EMPTY_ATTEMPT_NOTE } from './selfheal.ts';
-import { decideApproval, decidedByRunMode, effectiveRecovery, effectiveFirstPlanHold, effectiveFixtureRewrite, effectiveHeal, effectiveListedHeal, effectivePolicy, effectiveLiftsHolds, notesExemptionOn } from '../policy/policy.ts';
+import { decideApproval, decidedByRunMode, effectiveNoGates, effectiveRecovery, effectiveFirstPlanHold, effectiveFixtureRewrite, effectiveHeal, effectiveListedHeal, effectivePolicy, effectiveLiftsHolds, notesExemptionOn } from '../policy/policy.ts';
 import { TAINTED_ACTORS } from '../board/types.ts';
 import { RESOLVER_MAX_AGENT_RUNS } from './resolver-limits.ts';
 import { projectKeyOf } from '../context/service.ts';
 import { buildGraph, graphBudgets, isGraphPlan, itemsOf, sanitizeLine, topoOrder, validateTaskGraph } from './graph.ts';
 import { GraphBuilder } from './graph-build.ts';
-import { exemptPaths, isTamper, planListed, postBuildChecks, runBuild, type BuildInput, type Exemption, type TamperCode } from './envelope.ts';
+import { exemptPaths, isTamper, planListed, postBuildChecks, postBuildProblem, runBuild, type BuildInput, type Exemption, type TamperCode } from './envelope.ts';
 import { BAN_AFTER } from './bans.ts';
 import { providerLabel } from '../agents/providers/registry.ts';
 import type { ProviderId } from '../agents/providers/types.ts';
@@ -318,7 +319,7 @@ export class Stages {
     const body = `🤖 **Conductor needs you**\n\n${comment ?? reason}\n\n_To retry: move this card back to **To do** (or use Retry in the dashboard). Anything you add as a comment is included in the next attempt._`;
     const run = this.patch(key, (r) => {
       r.status = 'needs_human';
-      r.needsHuman = { reason: truncate(reason, 600), origin, at: now };
+      r.needsHuman = { reason: truncate(reason, 600), origin, at: now, code: Rec.codeFor(ladder, cause) };
       r.next = 'none';
       r.history.push({ ts: now, text: `Needs you: ${truncate(reason, 200)}` });
       // K1: the status change and its board effects are ONE write — a crash can never leave "needs you" without its explanation
@@ -335,9 +336,24 @@ export class Stages {
    * The hourly-cap gate blocks a switch too (the stop waits behind the gate with its own code).
    */
   private async toLadder(key: string, reasonRaw: string, origin: NextStep, code: RecoveryCode, hourlyCap: boolean): Promise<void> {
+    if (Rec.classOf(code) === 'cancel') return this.cancelQuietly(key);
     if (!hourlyCap && Rec.classOf(code) === 'switch' && (await this.trySwitch(key, origin, code))) return;
+    // a switch with no candidate, and every fresh-class stop, waits for R-fresh (its cooldown); the engine performs the fresh start
     return this.enterRecovery(key, reasonRaw, origin, code, undefined, hourlyCap ? 'resolver_cap' : undefined);
   }
+
+  /** S1 (Complete auto): the card was deleted — the run stops quietly (no card, comment or notification), and nothing is pushed for it. */
+  private cancelQuietly(key: string): void {
+    this.patch(key, (r) => {
+      r.status = 'aborted';
+      r.next = 'none';
+      r.pauseKind = undefined;
+      r.pausedUntil = undefined;
+      r.pauseReason = undefined;
+      r.history.push({ ts: this.c.clock.now(), text: 'The card was removed from the board — stopped' });
+    });
+  }
+
 
   /**
    * The route states a run's stage uses for `role`: the R-switch states (avoided tools out, nothing below the highest tier already tried) when
@@ -410,17 +426,23 @@ export class Stages {
     const repo = this.repo(run0);
     const label = providerLabel(o.provider);
     // 1. count it. A failed write never loses it: the store keeps it in memory, bans the tool in memory, and writes it later (Security A2-2)
+    const unconfirmed = o.metaRestored !== true;
+    // Security A2-4: a marker on the run record FIRST, so a tamper record or quarantine that never reaches the ban file is re-applied at the
+    // next engine start (idempotent by this id); it is cleared once both are on disk
+    const tid = `${key}:${run0.rev}:${o.code}:${randomUUID()}`; // unique per tamper (a fake clock must never merge two)
+    this.patch(key, (r) => void (r.pendingSafety = { id: tid, repo: run0.repo, provider: o.provider, code: o.code, at: this.c.clock.now(), ...(unconfirmed && o.metaBefore ? { fingerprint: o.metaBefore } : {}) }));
     let counted: { tampers: number; banned: boolean; newlyBanned: boolean; persisted: boolean };
     try {
-      counted = this.c.recordTamper(run0.repo, o.provider, o.code);
+      counted = this.c.recordTamper(run0.repo, o.provider, o.code, tid);
     } catch (e) {
       log.error(`${key}: the tamper could not be recorded: ${errMsg(e)}`);
       counted = { tampers: 0, banned: true, newlyBanned: false, persisted: false };
     }
     // 2. not confirmed restored: the whole repository is held (no agent job, no push) until its git settings match the pre-run fingerprint
     //    again. The restore is never re-run automatically (Security A2-1; Lead ruling).
-    const unconfirmed = o.metaRestored !== true;
-    if (unconfirmed && o.metaBefore) this.c.quarantineRepo(run0.repo, { key, provider: o.provider, code: o.code, fingerprint: o.metaBefore });
+    let quarantineSaved = true;
+    if (unconfirmed && o.metaBefore) quarantineSaved = this.c.quarantineRepo(run0.repo, { key, provider: o.provider, code: o.code, fingerprint: o.metaBefore });
+    if (counted.persisted && quarantineSaved) this.patch(key, (r) => void (r.pendingSafety = undefined));
     // 3. discard the attempt: back up, then move the folder aside. Never deleted. A folder that cannot be moved stays where it is, is never a
     //    builder folder again, and the next attempt uses a new build-<n> folder. Only a failed backup blocks, and only as a wait.
     const present = existsSync(o.buildWt);
@@ -476,6 +498,7 @@ export class Stages {
    */
   async tamperCleared(key: string): Promise<boolean> {
     if (!this.c.flushBans()) return false;
+    if (this.run(key).pendingSafety) this.patch(key, (r) => void (r.pendingSafety = undefined)); // everything is on disk now (A2-4)
     const run = this.run(key);
     const pending = run.tamperBackupPending;
     if (pending) {
@@ -556,6 +579,24 @@ export class Stages {
       r.pauseReason = undefined;
     });
     await this.toNeedsHuman(key, rec.reason || rec.lastReason, rec.origin);
+  }
+
+  /**
+   * C7: Per settings → Complete auto. A `needs_human` card made by this engine goes back on the Recovery ladder at its own code (a person's
+   * park, status `parked`, is never touched; an imported v1 card is not engine-made and keeps waiting for a person).
+   */
+  reenterLadder(key: string): boolean {
+    const r0 = this.run(key);
+    if (r0.status !== 'needs_human' || !r0.needsHuman || (r0.legacy && 'v1Key' in r0.legacy) || !effectiveRecovery(this.c.cfg())) return false;
+    const nh = r0.needsHuman;
+    const code = Rec.codeFor(nh.code as RecoveryCode | undefined, undefined);
+    this.patch(key, (r) => void r.history.push({ ts: this.c.clock.now(), text: 'Complete auto is on: this card goes back on the Recovery ladder' }));
+    if (Rec.classOf(code) === 'cancel') {
+      this.cancelQuietly(key);
+      return true;
+    }
+    this.enterRecovery(key, nh.reason, nh.origin, code);
+    return true;
   }
 
   /** Resolver calls across all cards in the last hour (the cheap check of a `resolver_cap` wait). */
@@ -851,9 +892,13 @@ export class Stages {
       }
     });
   }
-  /** A limit-rejected attempt did no work: it must not eat the per-card run budget. */
+  /**
+   * A limit-rejected attempt did no work: it must not eat the per-card run budget. Nor does an attempt whose agent process never ran
+   * (`notStarted`, set by the adapter for a missing binary, a spawn error or no provider: A3, a CLI that stays broken never quietly uses up
+   * the card's runs). A start or sign-in failure detected from the output of a process that DID run is counted (Security A3-1).
+   */
   private refundIfLimit(key: string, res: AgentResult): void {
-    if (!res.ok && (res.errorKind === 'limit' || res.errorKind === 'network')) this.patch(key, (r) => void (r.agentRuns = Math.max(0, r.agentRuns - 1)));
+    if (!res.ok && (res.errorKind === 'limit' || res.errorKind === 'network' || res.notStarted === true)) this.patch(key, (r) => void (r.agentRuns = Math.max(0, r.agentRuns - 1)));
   }
   private emitter(key: string, stage: StageName, loop: number, rev: number): (ev: EmitEvent) => void {
     return (ev) => {
@@ -1082,13 +1127,28 @@ export class Stages {
       try {
         await W.assertOwnedWorktree(repo, run.key, run.worktree, cfg.worktreeRoot);
       } catch (e) {
-        await this.toNeedsHuman(key, errMsg(e), 'plan');
-        return false;
+        if (!effectiveRecovery(cfg)) {
+          await this.toNeedsHuman(key, errMsg(e), 'plan');
+          return false;
+        }
+        // S2 (C6, N7): the recorded folder is not Conductor's: it is never touched; the run uses the repository's current checkout again
+        this.note(key, 'plan', 'The recorded worktree is not one Conductor owns, so it is left alone and the current checkout is used instead.');
+        run = this.patch(key, (r) => {
+          r.worktree = '';
+          r.branch = '';
+        });
       }
     }
     if (!run.worktree || !existsSync(run.worktree)) {
       this.note(key, 'plan', `Using the current branch of ${repo.name}…`);
-      const wt = await W.useCurrentCheckout({ repo, key: run.key });
+      let wt: Awaited<ReturnType<typeof W.useCurrentCheckout>>;
+      try {
+        wt = await W.useCurrentCheckout({ repo, key: run.key });
+      } catch (e) {
+        if (!effectiveRecovery(cfg)) throw e;
+        await this.toNeedsHuman(key, errMsg(e), 'plan', undefined, undefined, 'checkout'); // e.g. a detached checkout: R-wait (C6)
+        return false;
+      }
       run = this.patch(key, (r) => {
         r.worktree = wt.path;
         r.branch = wt.branch;
@@ -1104,12 +1164,24 @@ export class Stages {
       const inst = await W.installDeps(run.worktree, repo, { env: toolEnv(repo.envPassthrough), timeoutMs: cfg.pipeline.timeoutsMin.gate * 60_000, signal: this.c.signal(key) });
       if (!inst.ok) {
         if (this.c.signal(key).aborted) return false;
-        await this.toNeedsHuman(key, `Installing dependencies failed in the worktree. Fix the repo's setup command, then move the card back to To do.\n\n\`\`\`\n${truncate(inst.output.slice(-1500), 1500)}\n\`\`\``, 'plan');
-        return false;
+        if (effectiveRecovery(cfg) && (run.installWaits ?? 0) >= 3) {
+          // S3 (C5): after three waits the run goes on without the install, with a visible note (gates may fail for that reason)
+          this.note(key, 'plan', 'Installing dependencies failed three times, so Conductor continues without the install. Gates may fail for that reason.');
+          this.patch(key, (r) => {
+            r.lockfileHash = lock;
+            r.history.push({ ts: this.c.clock.now(), text: 'Continuing without installing dependencies (it failed three times)' });
+          });
+        } else {
+          if (effectiveRecovery(cfg)) this.patch(key, (r) => void (r.installWaits = (r.installWaits ?? 0) + 1));
+          await this.toNeedsHuman(key, `Installing dependencies failed in the worktree. Fix the repo's setup command, then move the card back to To do.\n\n\`\`\`\n${truncate(inst.output.slice(-1500), 1500)}\n\`\`\``, 'plan', undefined, undefined, 'install_failed');
+          return false;
+        }
+      } else {
+        this.patch(key, (r) => {
+          r.lockfileHash = lock;
+          r.installWaits = undefined;
+        });
       }
-      this.patch(key, (r) => {
-        r.lockfileHash = lock;
-      });
     }
     // baseline gates (once per run)
     if (!this.c.store.readArtifact<GateRun | null>(key, 'baseline.json', null) && repo.gates.length) {
@@ -1168,7 +1240,7 @@ export class Stages {
     const { item, problem } = this.integrity(run);
     if (problem) {
       if (this.integrityReplan(key, item)) return;
-      return this.toNeedsHuman(key, problem, 'plan');
+      return this.toNeedsHuman(key, problem, 'plan', undefined, undefined, item ? 'integrity' : 'card_deleted');
     }
     const repo = this.repo(run);
     const comments = item ? this.c.board.comments(item.id).filter((c) => c.author === 'user').slice(-20).map((c) => truncate(c.body, 2000)) : [];
@@ -1179,7 +1251,8 @@ export class Stages {
       preamble: preamble('plan'),
       key: run.key,
       task: taskBlock({ key: run.key, title: run.title, description: run.description, comments }),
-      feedback: run.feedback ? fence('plan-feedback', run.feedback, 8000) : '',
+      // R-fresh (N5): the fixed engine note is plain text; anything agent-derived stays inside the fence as data
+      feedback: [run.freshNote ?? '', run.feedback ? fence('plan-feedback', run.feedback, 8000) : ''].filter(Boolean).join('\n\n'),
       rev: String(run.rev),
       baseSha: run.baseSha.slice(0, 12),
       branch: run.branch,
@@ -1219,12 +1292,14 @@ export class Stages {
     this.patch(key, (r) => {
       r.complexity = plan.complexity;
       r.feedback = undefined;
+      r.freshNote = undefined;
+      if (r.recovery && r.recovery.attempts !== 0) r.recovery = Rec.progressed(r.recovery); // progress: the wait backoff starts again
       r.planReviewDone = false;
       r.history.push({ ts: this.c.clock.now(), text: `Plan rev ${r.rev} ready (${plan.complexity}, ${plan.acceptanceCriteria.length} AC)` });
     });
     if (plan.blocked.is) {
       const qs = plan.blocked.questions.map((q, i) => `${i + 1}. ${q}`).join('\n');
-      return this.toNeedsHuman(key, `The planner needs a decision before it can proceed:\n${qs}`, 'plan', `The planner needs your input before it can proceed:\n\n${qs}\n\nAnswer in a comment, then move this card back to **To do**.`);
+      return this.toNeedsHuman(key, `The planner needs a decision before it can proceed:\n${qs}`, 'plan', `The planner needs your input before it can proceed:\n\n${qs}\n\nAnswer in a comment, then move this card back to **To do**.`, undefined, 'plan_blocked');
     }
     if (plan.deliverable === 'answer' && String(plan.answer ?? '').trim()) {
       // a question / analysis: deliver the answer on the card and finish — never push it through build + verify
@@ -1256,7 +1331,7 @@ export class Stages {
       r.stageStartedAt = this.c.clock.now();
     });
     const plan = this.c.store.readArtifact<Plan | null>(key, `plan-${run.rev}.json`, null);
-    if (!plan) return this.toNeedsHuman(key, 'Plan artifact is missing; re-planning is needed.', 'plan');
+    if (!plan) return this.toNeedsHuman(key, 'Plan artifact is missing; re-planning is needed.', 'plan', undefined, undefined, 'plan_missing');
     const repo = this.repo(run);
     const prompt = render(loadTemplate('plan-review'), {
       ...(await this.projectBlocks(key, 'readonly', plan.filesToChange.map((f) => f.path))),
@@ -1298,9 +1373,26 @@ export class Stages {
   }
 
   // ───────────────────────── APPROVAL ─────────────────────────
-  async approvalGate(key: string, plan: Plan): Promise<void> {
-    const run = this.run(key);
+  /**
+   * Plan item 5 (A1 sweep, N8): while Complete auto is on, a plan waiting for approval (held under Per settings) is approved at once at the rev
+   * it was read at, by the Complete auto decision. Synchronous: no await between the check and the approval. Recorded as auto and bulk.
+   * Returns the rev to approve, or null (not Complete auto, not waiting, no plan, or the decision still holds).
+   */
+  completeAutoApproves(key: string): number | null {
     const cfg = this.c.cfg();
+    if (!effectiveRecovery(cfg)) return null;
+    const run = this.run(key);
+    if (run.status !== 'awaiting_approval') return null;
+    const plan = this.c.store.readArtifact<Plan | null>(key, `plan-${run.rev}.json`, null);
+    if (!plan) return null;
+    return this.approvalDecision(run, plan, cfg).decision.auto ? run.rev : null;
+  }
+
+  /**
+   * THE approval decision for a plan (Reviewer A3-2): one input assembly, used by the approval gate for a new plan and by the Complete auto
+   * sweep for a waiting one, so the two can never decide differently.
+   */
+  private approvalDecision(run: Run, plan: Plan, cfg: ReturnType<PipelineCtx['cfg']>) {
     const approved = this.c.persistent.load().repos[run.repo]?.approvedPlans ?? 0;
     const touchesProtected = W.diffScopeViolations(plan.filesToChange.map((f) => f.path), []).length > 0;
     // a big decomposition is a big change of plan: more than 8 items always waits for a person (the union of the items' files is the plan's
@@ -1316,6 +1408,13 @@ export class Stages {
       firstPlanHold: effectiveFirstPlanHold(cfg, approved),
       completeAuto: effectiveLiftsHolds(cfg),
     });
+    return { decision, approved, touchesProtected, bigGraph, project, forced };
+  }
+
+  async approvalGate(key: string, plan: Plan): Promise<void> {
+    const run = this.run(key);
+    const cfg = this.c.cfg();
+    const { decision, approved, touchesProtected, bigGraph, project, forced } = this.approvalDecision(run, plan, cfg);
     if (decision.auto) {
       const byMode = decidedByRunMode(cfg, { plan, forced }, project, approved);
       this.patch(key, (r) => {
@@ -1365,10 +1464,10 @@ export class Stages {
     const { item: card, problem } = this.integrity(run);
     if (problem) {
       if (this.integrityReplan(key, card)) return;
-      return this.toNeedsHuman(key, problem, 'plan');
+      return this.toNeedsHuman(key, problem, 'plan', undefined, undefined, card ? 'integrity' : 'card_deleted');
     }
     const plan = this.c.store.readArtifact<Plan | null>(key, `plan-${run.rev}.json`, null);
-    if (!plan) return this.toNeedsHuman(key, 'The approved plan is missing; re-planning is needed.', 'plan');
+    if (!plan) return this.toNeedsHuman(key, 'The approved plan is missing; re-planning is needed.', 'plan', undefined, undefined, 'plan_missing');
     if (!(await this.ensureWorkspace(key))) return;
     run = this.run(key);
 
@@ -1386,12 +1485,12 @@ export class Stages {
     const known = run.commitSha ?? run.baseSha;
     if (head && head !== known && head !== run.baseSha && !(await this.hasUncommitted(run.worktree))) {
       const scope = await this.fastPathScopeProblem(run, plan, head);
-      if (scope) return this.toNeedsHuman(key, scope, 'build');
+      if (scope) return this.toNeedsHuman(key, scope, 'build', undefined, undefined, 'scope');
       const ex = this.exemption(key, plan);
-      const secretProblem = await postBuildChecks(run.worktree, run.baseSha, ex.paths, this.c.scanEntriesFor(run), known, { deferFixtureShapes: this.c.shipEffective(), notes: ex.notes });
-      if (secretProblem) {
-        if (this.scheduleFixtureRewrite(key, secretProblem, head)) return;
-        return this.toNeedsHuman(key, secretProblem, 'build');
+      const pb = await postBuildProblem(run.worktree, run.baseSha, ex.paths, this.c.scanEntriesFor(run), known, { deferFixtureShapes: this.c.shipEffective(), notes: ex.notes });
+      if (pb) {
+        if (this.scheduleFixtureRewrite(key, pb.text, head)) return;
+        return this.toNeedsHuman(key, pb.text, 'build', undefined, undefined, pb.kind === 'scope' ? 'scope' : 'secret');
       }
       this.note(key, 'build', 'Found a finished build from before a restart — moving on to verification.');
       this.patch(key, (r) => {
@@ -1409,7 +1508,20 @@ export class Stages {
       try {
         refs = await W.backupRefs(run.worktree, run.key, run.rev);
       } catch (e) {
-        return this.toNeedsHuman(key, `Unfinished work from an interrupted build could not be backed up (${truncate(errMsg(e), 160)}), so Conductor will not discard it. Check the worktree, then move the card to To do.`, 'build');
+        if (effectiveRecovery(cfg)) {
+          // S8 (N7): the stuck folder is moved aside (never deleted, never reset), the run goes back to the current checkout, then R-fresh
+          try {
+            const aside = await W.moveDetachedAside(repo.path, run.worktree);
+            this.note(key, 'build', `The folder with unfinished work could not be backed up, so it was moved aside to ${aside} (nothing deleted).`);
+            this.patch(key, (r) => {
+              r.worktree = '';
+              r.branch = '';
+            });
+          } catch (e2) {
+            log.warn(`${key}: could not move the stuck folder aside: ${errMsg(e2)} (it is left as it is)`);
+          }
+        }
+        return this.toNeedsHuman(key, `Unfinished work from an interrupted build could not be backed up (${truncate(errMsg(e), 160)}), so Conductor will not discard it. Check the worktree, then move the card to To do.`, 'build', undefined, undefined, 'backup_failed');
       }
       await W.resetToCommit(run.worktree, known);
       this.note(key, 'build', `Discarded partial work from an interrupted build${refs.stashRef ? ` (backup: ${refs.stashRef})` : ''}.`);
@@ -1526,9 +1638,13 @@ export class Stages {
       case 'held': {
         // `return await`: the finally below removes the build folder, so the backup and move-aside must finish first
         if (isTamper(out.code)) return await this.onTamper(key, { provider: cand.id, code: out.code, reason: out.reason, metaRestored: out.metaRestored, metaBefore: out.metaBefore, buildWt });
-        if (out.code === 'isolation_pre') return this.toNeedsHuman(key, out.reason, 'build', undefined, undefined, 'isolation_pre');
+        if (out.code === 'isolation_pre') {
+          this.patch(key, (r) => void (r.agentRuns = Math.max(0, r.agentRuns - 1))); // nothing started: no run spent
+          return this.toNeedsHuman(key, out.reason, 'build', undefined, undefined, 'isolation_pre');
+        }
         if (this.scheduleFixtureRewrite(key, out.reason)) return;
-        return this.toNeedsHuman(key, out.reason, 'build');
+        if (out.code === 'setup') this.patch(key, (r) => void (r.agentRuns = Math.max(0, r.agentRuns - 1))); // nothing started: no run spent
+        return this.toNeedsHuman(key, out.reason, 'build', undefined, undefined, Rec.heldCode(out.code));
       }
       case 'failed':
         return await this.handleBuildFailure(key, out.res, out.provider, cand.account, role); // awaited: an R-switch backs up the folder first
@@ -1543,15 +1659,15 @@ export class Stages {
         const headNow = await gitOk(buildWt, ['rev-parse', 'HEAD']).catch(() => '');
         if (headNow && headNow !== tip) {
           const ex = this.exemption(key, plan);
-          const selfProblem = await postBuildChecks(buildWt, run.baseSha, ex.paths, this.c.scanEntriesFor(run), tip, { deferFixtureShapes: this.c.shipEffective(), notes: ex.notes });
+          const selfProblem = await postBuildProblem(buildWt, run.baseSha, ex.paths, this.c.scanEntriesFor(run), tip, { deferFixtureShapes: this.c.shipEffective(), notes: ex.notes });
           if (selfProblem) {
-            if (this.scheduleFixtureRewrite(key, selfProblem)) return;
-            return this.toNeedsHuman(key, selfProblem, 'build');
+            if (this.scheduleFixtureRewrite(key, selfProblem.text)) return;
+            return this.toNeedsHuman(key, selfProblem.text, 'build', undefined, undefined, selfProblem.kind === 'scope' ? 'scope' : 'secret');
           }
           const selfScope = await this.fastPathScopeProblem(run, plan, headNow);
-          if (selfScope) return this.toNeedsHuman(key, selfScope, 'build');
+          if (selfScope) return this.toNeedsHuman(key, selfScope, 'build', undefined, undefined, 'scope');
           const landed = await this.land(key, repo.path, headNow);
-          if (!landed.ok) return this.toNeedsHuman(key, landed.detail, 'build');
+          if (!landed.ok) return this.toNeedsHuman(key, landed.detail, 'build', undefined, undefined, 'landing'); // S13: Slice C
           this.note(key, 'build', 'The builder committed its own work — keeping it and moving on to verification.');
           this.patch(key, (r) => {
             r.commitSha = landed.sha;
@@ -1587,10 +1703,10 @@ export class Stages {
           // no plan review happened: the build may touch ONLY the files the plan listed, for every path
           const planSet = new Set(plan.filesToChange.map((f) => f.path.replace(/^\.\//, '')));
           const extra = out.files.filter((f) => !planSet.has(f));
-          if (extra.length) return this.toNeedsHuman(key, `This fast-path change touched files the plan did not list: ${extra.slice(0, 6).join(', ')}. They were not merged onto the current branch.`, 'build');
+          if (extra.length) return this.toNeedsHuman(key, `This fast-path change touched files the plan did not list: ${extra.slice(0, 6).join(', ')}. They were not merged onto the current branch.`, 'build', undefined, undefined, 'scope');
         }
         const landed = await this.land(key, repo.path, out.sha);
-        if (!landed.ok) return this.toNeedsHuman(key, landed.detail, 'build');
+        if (!landed.ok) return this.toNeedsHuman(key, landed.detail, 'build', undefined, undefined, 'landing'); // S13: Slice C
         this.patch(key, (r) => {
           r.commitSha = landed.sha;
           r.commitNote = undefined;
@@ -1659,7 +1775,7 @@ export class Stages {
   private async nextLoopOrHuman(key: string, why: string): Promise<void> {
     const run = this.run(key);
     if (run.loop >= run.loopBudget) {
-      return this.toNeedsHuman(key, `${why}, and the loop limit (${run.loopBudget}) is reached.`, 'verify');
+      return this.toNeedsHuman(key, `${why}, and the loop limit (${run.loopBudget}) is reached.`, 'verify', undefined, undefined, 'loop_limit');
     }
     this.patch(key, (r) => {
       r.loop += 1;
@@ -1733,10 +1849,10 @@ export class Stages {
     const { item: card, problem } = this.integrity(run);
     if (problem) {
       if (this.integrityReplan(key, card)) return;
-      return this.toNeedsHuman(key, problem, 'plan');
+      return this.toNeedsHuman(key, problem, 'plan', undefined, undefined, card ? 'integrity' : 'card_deleted');
     }
     const plan = this.c.store.readArtifact<Plan | null>(key, `plan-${run.rev}.json`, null);
-    if (!plan) return this.toNeedsHuman(key, 'The approved plan is missing; re-planning is needed.', 'plan');
+    if (!plan) return this.toNeedsHuman(key, 'The approved plan is missing; re-planning is needed.', 'plan', undefined, undefined, 'plan_missing');
 
     // 1) deterministic gates (ground truth), compared against the baseline by failure set
     await this.reinstallIfLockChanged(key, 'verify');
@@ -1751,7 +1867,7 @@ export class Stages {
       if (comparison.unverified.length) unverifiedWhy = `Gate(s) already failing before the change with unparseable output — regressions cannot be excluded: ${comparison.unverified.join(', ')}`;
     } else {
       unverifiedWhy = 'No automated quality gates (tests/lint/typecheck) were detected for this repository — the result rests on the AI review alone.';
-      if (cfg.pipeline.noGates === 'block') {
+      if (effectiveNoGates(cfg) === 'block') {
         return this.toNeedsHuman(key, `${unverifiedWhy} Add gate commands for this repo (config) or set noGates to "warn".`, 'verify', undefined, undefined, 'no_gates');
       }
     }

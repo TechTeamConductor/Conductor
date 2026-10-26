@@ -73,7 +73,7 @@ export function claudeProvider(d: ProviderDeps): Provider {
     async runResearch(req: ResearchRunReq) {
       const cfg = d.getConfig();
       const bin = resolveBin(cfg.agents.claude.bin);
-      if (!bin) return { ok: false, text: '', exitCode: null, errorKind: 'spawn' as const, error: `Claude CLI "${cfg.agents.claude.bin}" not found. Install Claude Code or set agents.claude.bin.` };
+      if (!bin) return { ok: false, text: '', exitCode: null, errorKind: 'spawn' as const, notStarted: true, error: `Claude CLI "${cfg.agents.claude.bin}" not found. Install Claude Code or set agents.claude.bin.` };
       // web tools need the isolated profile: the fallback that loads project/local settings (hooks) is refused for research
       if (cfg.agents.claude.isolation !== 'safe-mode') return { ok: false, text: '', exitCode: null, errorKind: 'isolation' as const, error: "Deep Research needs Claude's safe-mode isolation." };
       const sel = req.sel && req.sel.tool === 'claude' ? req.sel : toolDefaultResolved(cfg, 'claude'); // a selection for another tool is never applied here (CR-N2)
@@ -96,7 +96,7 @@ export function claudeProvider(d: ProviderDeps): Provider {
     async runReadOnly(req: ReadOnlyRunReq) {
       const cfg = d.getConfig();
       const bin = resolveBin(cfg.agents.claude.bin);
-      if (!bin) return { ok: false, text: '', exitCode: null, errorKind: 'spawn' as const, error: `Claude CLI "${cfg.agents.claude.bin}" not found. Install Claude Code or set agents.claude.bin.` };
+      if (!bin) return { ok: false, text: '', exitCode: null, errorKind: 'spawn' as const, notStarted: true, error: `Claude CLI "${cfg.agents.claude.bin}" not found. Install Claude Code or set agents.claude.bin.` };
       const key = req.stage === 'plan' ? 'plan' : req.stage === 'plan_review' ? 'review' : 'verify';
       const baseTurns = cfg.agents.claude.maxTurns[key];
       const maxTurns = Math.min(Math.round(baseTurns * (req.maxTurnsFactor ?? 1)), READONLY_MAX_TURNS_CEILING);
