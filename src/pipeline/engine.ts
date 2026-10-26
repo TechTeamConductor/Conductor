@@ -28,6 +28,8 @@ import { completeAutoOwnsPush, effectiveRecovery, effectiveShip } from '../polic
 import * as Rec from './recovery.ts';
 import { ToolBans, type RepoId } from './bans.ts';
 import { metaFingerprint, sameFingerprint } from '../git/meta.ts';
+import { scanTextHit } from '../git/branchscan.ts';
+import { shipExcludeEdits } from './strip.ts';
 import type { Board, Project, WorkItem } from '../board/index.ts';
 import { BoardError } from '../board/index.ts';
 import { TAINTED_ACTORS } from '../board/types.ts';
@@ -560,7 +562,7 @@ export class Engine {
     }
     const wait = { kind: 'wait' as const };
     if (rec.code === 'tamper') return (await this.stages.tamperCleared(r.key)) ? { kind: 'resume' } : wait; // D5 wait (cheap checks only)
-    if (rec.placeholder) return wait; // SLICE B / SLICE C PLACEHOLDER: a secret or a failed landing waits here, no agent
+    if (rec.placeholder) return wait; // SLICE C PLACEHOLDER: a failed landing waits here, no agent
     if (rec.class === 'fresh' || rec.class === 'switch') {
       // R-fresh: the per-card cooldown is over (nextAt); the global cap of fresh starts per hour across all cards makes it wait, never stop
       const recent = Rec.freshInLastHour(this.d.store.list(), now);
@@ -894,6 +896,8 @@ export class Engine {
       r.limitPauses = 0; // B3b: a human restart resets the paused-episode cap, as it resets limitEpisode
       r.limitPausedEpisode = undefined;
       r.pauseKind = undefined;
+      r.strip = undefined;
+      r.stripNote = undefined;
       r.recovery = undefined; // a person's restart is the only thing (with a changed description, A3) that resets the Recovery ladder (N3)
       r.moved = undefined;
       if (item) {
@@ -982,6 +986,8 @@ export class Engine {
       r.scopeRevertsUsed = undefined;
       r.installWaits = undefined;
       r.integrityReplans = undefined;
+      r.strip = undefined; // Slice B: a fresh start drops an unfinished strip (its folder is removed by the build that stopped)
+      r.stripNote = undefined;
       // N4: resolverUsed / resolverRounds / resolverCauseUsed / resolverExtended / resolverRuns stay as they are (lifetime limits per card)
       const desc = item.description ?? '';
       if (sha1(desc) !== r.descHash || item.title !== r.title) {
@@ -1768,17 +1774,32 @@ export class Engine {
       return Object.keys(edits).length ? edits : null;
     };
 
+    // Slice B item 12 (N10): a secret in commits already on the person's branch. Engine code (never the builder) removes it from what is
+    // pushed: a flagged file is set to its state before the run in every pushed commit (left out when the run added it); a secret-bearing file
+    // name is renamed; a secret-bearing message is replaced. The cleaned copy goes ONLY to the conductor/ fallback; the scan runs again.
+    const secretFix = !manual && run.shipSecretFix === true && effectiveRecovery(cfg);
+    const envEntries = [...(this.d.secrets?.() ?? []).map((value) => ({ name: 'SECRET', value, multiline: false })), ...this.envEntriesFor(repo, true)];
+    let excluded: { dropped: string[]; kept: string[] } | null = null;
+    const secretExclude = async (ctx: { repoRoot: string; commits: string[]; files: string[]; range: string[] }): Promise<FixtureEdits | null> => {
+      const out = await shipExcludeEdits(ctx.repoRoot, ctx, envEntries);
+      excluded = { dropped: out.dropped, kept: out.kept };
+      return out.edits;
+    };
+    const safeMessage = (sha: string, message: string): string | null =>
+      scanTextHit(message, envEntries) ? `${run!.key}: Conductor change (message replaced: it contained a secret-looking value)` : null;
+
     const out = await ship({
       repoRoot: repo.path,
       remote,
       key: run.key,
+      ...(secretFix ? { forceFallback: true, messageFor: safeMessage } : {}),
       tip: run.shipSha && run.shipBase === run.commitSha ? run.shipSha : run.commitSha, // the scanned (possibly re-authored) commit, while the card's own commit is unchanged
       recordedShas: recorded,
       owners,
       identity: run.shipIdentity,
       developerIdentity: cfg.developerIdentity ?? null,
-      envEntries: [...(this.d.secrets?.() ?? []).map((value) => ({ name: 'SECRET', value, multiline: false })), ...this.envEntriesFor(repo, true)],
-      ...(manual ? {} : { fixtureRewrite }), // the builder-rewrite loop is Complete auto only
+      envEntries,
+      ...(manual ? {} : { fixtureRewrite: secretFix ? secretExclude : fixtureRewrite }), // the builder-rewrite loop is Complete auto only
       beforePush: async () => {
         this.shipping.add(run!.repo); // synchronously before the busy re-check: nothing can start between the check and the push
         if (this.busyRepos().has(run!.repo)) return 'An agent started working in this repository while Ship was checking, so nothing was pushed. Ship tries again later.';
@@ -1848,6 +1869,13 @@ export class Engine {
       const where = `${remote}/${out.prepared.target}`;
       r.history.push({ ts: this.clock.now(), text: out.pushed ? `Pushed ${pushedSha.slice(0, 7)} to ${where}` : `Already on ${where} (${pushedSha.slice(0, 7)}) — nothing to push` });
       Effects.enqueue(r, `ship-pushed:${pushedSha}`, { kind: 'comment', payload: { body: `🤖 **Pushed** — ${out.pushed ? 'pushed' : 'already on'} \`${pushedSha.slice(0, 12)}\` ${out.pushed ? 'to' : 'at'} \`${where}\`. Cards that depend on this one can start.` } }, secrets);
+      // Reviewer B-1: the card names the files whose edits were NOT pushed (the pushed copy is incomplete; the local branch keeps them)
+      const ex = excluded as { dropped: string[]; kept: string[] } | null;
+      if (ex && ex.dropped.length) {
+        const note = `To keep a secret-looking value out of the push, these files were pushed as they were before (their changes are only on your local branch): ${ex.dropped.slice(0, 8).join(', ')}.`;
+        r.history.push({ ts: this.clock.now(), text: redact(note, secrets) });
+        Effects.enqueue(r, `ship-dropped:${pushedSha}`, { kind: 'comment', payload: { body: `🤖 **Left out of the push** — ${note}` } }, secrets);
+      }
     });
     await this.effects.flush(key).catch(() => undefined);
     this.changed();

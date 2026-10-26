@@ -91,6 +91,8 @@ test('A3 table: in Complete auto every A-scope stop id ends done or recovering w
     }
     await ticks(h, clock, 12, 30 * MIN);
     for (let i = 0; i < 10; i++) { clock.advance(25 * 60 * MIN); await h.engine.tick(); await h.engine.idle(); } // past every cooldown
+    // let anything that was just queued finish its stage (no clock advance: nothing new becomes due)
+    for (let i = 0; i < 20 && h.store.list().some((r) => r.status === 'queued' || r.status === 'running'); i++) { await h.engine.tick(); await h.engine.idle(); }
     assert.equal(parked, 0, 'needs_human was never written');
     for (const [id, key] of keys) {
       const r = h.run(key);

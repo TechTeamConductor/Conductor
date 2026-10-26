@@ -230,6 +230,7 @@ function defaultPlan() {
     risks: ['None significant.'],
     coverage: [{ requirement: title, change: 'new module + test', verification: 'npm test' }],
     complexity: 'S',
+    secrets: { included: false, sources: [] },
   };
 }
 const planFor = () => ({ ...defaultPlan(), ...(step.json ?? {}) });

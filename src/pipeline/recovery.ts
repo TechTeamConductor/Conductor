@@ -42,6 +42,8 @@ export type RecoveryCode =
   | 'setup' // S11: builder eligibility, guard setup, git settings unreadable, commit failed (git errors): a wait
   | 'secret' // S7, S11 secret / commit guard, S12 secret: Slice B
   | 'landing' // S13: landing onto the checkout failed: Slice C
+  | 'plan_secret' // Slice B: the plan says it includes a secret value (re-plan)
+  | 'secret_unstripped' // Slice B: two strips did not remove a secret (R-fresh)
   | 'unclassified'; // a stop no call site named (fresh, the generic recovery)
 
 /** transient = R-wait (A1). The other classes are handled by later slices; until then they wait on a placeholder (see `PLACEHOLDER`). */
@@ -135,8 +137,10 @@ const CLASS: Readonly<Record<RecoveryCode, RecoveryClass>> = Object.freeze({
   backup_failed: 'fresh',
   loop_limit: 'fresh',
   setup: 'transient',
-  secret: 'secret',
+  secret: 'fresh', // Slice B: a secret is stripped before landing; what reaches the ladder anyway gets R-fresh (no placeholder)
   landing: 'ship',
+  plan_secret: 'fresh',
+  secret_unstripped: 'fresh',
   unclassified: 'fresh',
 });
 
@@ -170,16 +174,18 @@ const REASON: Readonly<Record<RecoveryCode, string>> = Object.freeze({
   backup_failed: 'Unfinished work could not be backed up. Conductor kept the folder aside and plans the card again.',
   loop_limit: 'The build and verify loop used its budget. Conductor plans it again.',
   setup: 'Conductor could not set up a safe build (git settings, the guard or the commit). It checks again by itself.',
-  secret: 'A secret-looking value was found. This card waits for the secret-removal step (not built yet: Slice B). No agent runs on it.',
+  secret: 'A secret-looking value was found. Conductor plans the card again (credentials are referenced by name only).',
   landing: 'The change could not be landed on your checkout. This card waits for the landing step (not built yet: Slice C). No agent runs on it.',
+  plan_secret: 'The plan said it includes a secret value. Conductor plans it again; credentials are referenced only by their environment or config name.',
+  secret_unstripped: 'A secret-looking value could not be removed in two tries. Conductor plans the card again.',
   unclassified: 'This step stopped. Conductor plans it again.',
 });
 
-// SLICE B / SLICE C PLACEHOLDER (the only ones left after A3): a secret (Slice B: strip before landing, Ship-side exclusion) and a failed
-// landing (Slice C: S13, push to the fallback) wait here with a fixed reason. Their check never passes, so no agent starts and the card is
-// never parked. Every other class has its own rung: transient = R-wait, switch = R-switch then R-fresh, fresh = R-fresh (R-split from the
+// SLICE C PLACEHOLDER (the only one left after Slice B): a failed landing (S13, push to the fallback) waits here with a fixed reason. Its
+// check never passes, so no agent starts and the card is never parked. A secret is stripped before landing (Slice B, `stripSecrets`) and,
+// when that cannot be done, gets R-fresh. Every other class has its own rung: transient = R-wait, switch = R-switch then R-fresh, fresh = R-fresh (R-split from the
 // 2nd), tamper = D5, cancel = the run stops quietly.
-export const PLACEHOLDER: ReadonlySet<RecoveryClass> = new Set<RecoveryClass>(['secret', 'ship']);
+export const PLACEHOLDER: ReadonlySet<RecoveryClass> = new Set<RecoveryClass>(['ship']); // Slice B removed the secret placeholder
 
 /** R-fresh cooldown before fresh start n (0-based): 0, 30 min, 2 h, 6 h, then 24 h repeating (N3). */
 export const COOLDOWN_MIN: readonly number[] = Object.freeze([0, 30, 120, 360, 1440]);
@@ -220,6 +226,7 @@ export function freshStarted(prev: RunRecovery | undefined, o: { now: number; co
  */
 export function freshNote(code: RecoveryCode, n: number, split: boolean): string {
   const lines = [`Conductor is planning this card again (fresh start ${n}). The previous attempt stopped: ${reasonFor(code)}`];
+  if (code === 'plan_secret' || code === 'secret_unstripped') lines.push('Never include a credential, token, key or .env value anywhere (source, tests, docs, commit messages, file names). Reference credentials only by their environment or config name, and use placeholders in tests and docs.');
   if (code === 'plan_blocked') lines.push('Do not block on a question. Pick the safest assumption, record it under assumptions, and reference any credential only by its environment or config name.');
   if (split) lines.push('Split the work into a task graph (taskGraph.items) of smaller tasks that can each be built and tested on their own.');
   return lines.join('\n');

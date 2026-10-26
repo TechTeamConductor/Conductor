@@ -74,6 +74,8 @@ export interface Plan {
   answer?: string;
   /** Optional decomposition (M3). A graph of fewer than 2 items is treated as no graph. */
   taskGraph?: { items: PlanItem[] };
+  /** Slice B: the planner's claim (required in new replies; absent in plans written before it = none included, no sources). Never relaxes a scan. */
+  secrets?: { included: boolean; sources: string[] };
 }
 /** One planned unit of work. `files` are advisory for scope (build-class items only; ⊆ plan.filesToChange). */
 export interface PlanItem {
@@ -386,6 +388,14 @@ export interface Run {
   tamperBackupPending?: string;
   /** S3 (Complete auto): installs that failed in a row; after 3 waits the run goes on without the install. */
   installWaits?: number;
+  /** Security B-4: a crash-window range that was NOT made by this run (never adopted); it is not looked at again. */
+  crashSkip?: string;
+  /** Slice B item 12: Ship removes a scanned secret from what is pushed (engine code) and pushes the cleaned copy only to the conductor/ fallback. */
+  shipSecretFix?: boolean;
+  /** Slice B: a secret strip in progress in the build folder (its base is the tip the folder was opened at; tries = fix tasks given). */
+  strip?: { base: string; tries: number };
+  /** Slice B: the builder's fix task (file:line and left-out files only, never a value). Shown fenced in the fix prompt. */
+  stripNote?: string;
   /** R-fresh / R-split: the fixed engine note for the next plan prompt (never agent text; cleared once the plan is written). */
   freshNote?: string;
   /** The resolver's look owed to a stop that waited behind the hourly-cap gate: run first in the next job (A3). */

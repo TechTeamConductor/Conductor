@@ -723,7 +723,12 @@ async function snapshotTree(top: string): Promise<string> {
 
 export type CommitResult =
   | { ok: true; sha: string; files: string[] }
-  | { ok: false; reason: 'nothing' | 'guard' | 'hook' | 'error'; detail: string; files?: string[] };
+  | { ok: false; reason: 'nothing' | 'guard' | 'hook' | 'error'; detail: string; files?: string[]; /** guard only: what was found per path (code constants) */ found?: GuardFinding[] };
+/** Slice B: a commit-guard refusal per path. `large` is NOT a secret (Reviewer A3-1). `diff` = the staged diff was too large to scan. */
+export interface GuardFinding {
+  path: string;
+  kind: 'name' | 'large' | 'content' | 'diff';
+}
 
 const SECRET_NAME_RE = [/^\.env/i, /\.pem$/i, /^id_(rsa|dsa|ecdsa|ed25519)/i, /\.key$/i, /\.p12$/i, /\.pfx$/i];
 const ENV_EXAMPLE_RE = /^\.env(\..+)?\.(example|sample|template|dist|defaults)$/i;
@@ -773,18 +778,21 @@ export async function commitAll(o: {
     // ── guard ──
     const problems: string[] = [];
     const bad = new Set<string>();
+    const found: GuardFinding[] = [];
     for (const s of staged) {
       if (s.status.startsWith('D')) continue;
       const base = basename(s.path);
       if (SECRET_NAME_RE.some((re) => re.test(base)) && !ENV_EXAMPLE_RE.test(base)) {
         problems.push(`secret-like file name: ${s.path}`);
         bad.add(s.path);
+        found.push({ path: s.path, kind: 'name' });
       }
       try {
         const st = await lstat(join(top, s.path));
         if (st.isFile() && st.size > maxFileBytes) {
           problems.push(`file too large: ${s.path} (${fmtBytes(st.size)} > ${fmtBytes(maxFileBytes)})`);
           bad.add(s.path);
+          found.push({ path: s.path, kind: 'large' });
         }
       } catch {
         /* vanished: ignore */
@@ -797,18 +805,20 @@ export async function commitAll(o: {
       if (patch.stdoutTruncated) {
         problems.push('staged diff too large to scan for secrets');
         for (const p of files) bad.add(p);
+        found.push({ path: '', kind: 'diff' });
       } else {
         for (const [path, added] of addedTextByFile(patch.stdout)) {
           if (looksSecret(added) && !(o.deferFixtureShapes && testOrFixturePath(path))) {
             problems.push(`secret-looking content in added lines: ${path}`);
             bad.add(path);
+            found.push({ path, kind: 'content' });
           }
         }
       }
     }
     if (problems.length > 0) {
       await unstage();
-      return { ok: false, reason: 'guard', detail: problems.join('\n'), files: [...bad] };
+      return { ok: false, reason: 'guard', detail: problems.join('\n'), files: [...bad], found };
     }
 
     // ── commit (repo hooks DO run; never --no-verify) ──

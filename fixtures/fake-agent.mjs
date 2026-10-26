@@ -155,7 +155,7 @@ if (!isBuild) {
     currentState: 'No implementation yet.', expectedState: 'Feature exists with a test.',
     acceptanceCriteria: [{ id: 'AC1', text: `${title} works`, verification: 'node --test' }],
     filesToChange: [{ path: `feature-${key.toLowerCase()}.mjs`, action: 'create', change: 'implement', reason: 'AC1' }],
-    steps: ['Implement', 'Test'], testing: { commands: ['npm test'], cases: ['works'] }, risks: [], coverage: [{ requirement: title, change: 'new module', verification: 'npm test' }], complexity: 'S',
+    steps: ['Implement', 'Test'], testing: { commands: ['npm test'], cases: ['works'] }, risks: [], coverage: [{ requirement: title, change: 'new module', verification: 'npm test' }], complexity: 'S', secrets: { included: false, sources: [] },
   };
   const ids = acIds.length ? acIds : ['AC1'];
   const payload =
@@ -193,13 +193,19 @@ for (const [rel, content] of Object.entries(files)) {
   await sleep(10);
 }
 for (const rel of step.delete ?? []) rmSync(resolve(workspace, rel), { force: true });
+// `bigFile: { path, bytes }`: a large file written quietly (its content is never echoed as an event)
+if (step.bigFile) {
+  const p = resolve(workspace, step.bigFile.path);
+  mkdirSync(dirname(p), { recursive: true });
+  writeFileSync(p, 'x'.repeat(Number(step.bigFile.bytes)));
+}
 if (step.attemptPush) {
   const r = spawnSync('git', ['push', ...(step.attemptPush === true ? ['origin', 'HEAD:refs/heads/probe'] : step.attemptPush)], { cwd: workspace, encoding: 'utf8' });
   out({ type: 'tool_call', subtype: 'completed', call_id: 'push', tool_call: { shellToolCall: { args: { command: 'git push' }, result: { success: { exitCode: r.status ?? -1, stdout: r.stdout, stderr: r.stderr } } } }, session_id: sid });
 }
 if (step.commitSelf) {
   spawnSync('git', ['add', '-A'], { cwd: workspace });
-  spawnSync('git', ['-c', 'user.name=Agent', '-c', 'user.email=agent@example.com', 'commit', '-q', '-m', 'agent committed by itself'], { cwd: workspace });
+  spawnSync('git', ['-c', 'user.name=Agent', '-c', 'user.email=agent@example.com', 'commit', '-q', '-m', String(step.commitMessage ?? 'agent committed by itself')], { cwd: workspace });
 }
 if (step.tamperGit) {
   // plant persistent code execution the way a hostile builder would: a repo-local alias/hook setting and a git hook

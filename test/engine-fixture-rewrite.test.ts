@@ -65,7 +65,7 @@ test('Per settings still stops on the same test file', async () => {
   }
 });
 
-test('Complete auto still stops for a production path and a secret file name (A1: Complete auto waits on the Recovery ladder instead of parking)', async () => {
+test('Complete auto strips a production-path secret and a secret file name before landing (Slice B): a builder that never fixes it gets two fix tasks, then R-fresh — never parked, never committed', async () => {
   for (const files of [{ 'src/connection-store.ts': SECRET_TS }, { 'certs/server.pem': 'not-a-key\n' }] as Record<string, string>[]) {
     const h = await harness('complete-auto');
     try {
@@ -73,17 +73,19 @@ test('Complete auto still stops for a production path and a secret file name (A1
       const key = h.issue('Do not leak');
       await h.settle();
       const r = h.run(key);
-      recovering(r);
-      assert.match(r.recovery?.reason ?? '', /secret/i);
+      assert.notEqual(r.status, 'needs_human');
       assert.equal(r.secretFixtureRewrites, undefined);
-      assert.equal(builds(h).length, 1);
+      assert.ok(r.history.some((l) => /^Before landing:/.test(l.text)), 'a fix task or a left-out file before landing');
+      assert.ok(r.history.some((l) => /^R-fresh: planning again/.test(l.text)), 'the fake repeats the leak: after two strips, R-fresh');
+      assert.equal(r.recovery?.code, 'secret_unstripped');
+      assert.doesNotMatch(JSON.stringify(r), /ghp_|BEGIN/);
     } finally {
       await h.cleanup();
     }
   }
 });
 
-test('a second test-file failure under Complete auto still needs a person (A1: Complete auto waits on the Recovery ladder instead of parking)', async () => {
+test('a second test-file failure under Complete auto goes to the Slice B strip (after the once-only fixture rewrite) and then R-fresh — never a person', async () => {
   const h = await harness('complete-auto');
   try {
     h.scenario({
@@ -96,10 +98,10 @@ test('a second test-file failure under Complete auto still needs a person (A1: C
     const key = h.issue('Still secret');
     await h.settle();
     const r = h.run(key);
-    recovering(r);
+    recovering(r, 'secret_unstripped');
     assert.equal(r.secretFixtureRewrites, 1);
-    assert.equal(builds(h).length, 2);
-    assert.match(r.recovery?.reason ?? '', /connection-store\.test\.ts/);
+    assert.ok(builds(h).length >= 3, 'the fixture rewrite, then the strip fix tasks');
+    assert.ok(r.history.some((l) => /^Before landing: fix task/.test(l.text)));
   } finally {
     await h.cleanup();
   }

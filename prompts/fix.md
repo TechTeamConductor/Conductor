@@ -34,7 +34,7 @@ Verifier's overall summary: {{verifierSummary}}
 {{/commitNote}}
 
 ## Rules
-- Fix the root cause, not the symptom. Add or adjust tests that would have caught each problem. In tests and fixtures, never write real tokens or credential-shaped strings (`ghp_`, `sk-`, `eyJ` JWTs, PEM private keys). Use obvious placeholders such as `token-placeholder`.
+- Fix the root cause, not the symptom. Add or adjust tests that would have caught each problem. In tests and fixtures, never write real tokens or credential-shaped strings (`ghp_`, `sk-`, `eyJ` JWTs, PEM private keys). Use obvious placeholders such as `token-placeholder`. Never hard-code a credential, token, key, password or `.env` value anywhere (source, config, tests, docs, commit messages or file names). Reference credentials only by their environment variable or config name, and use obvious placeholders such as `token-placeholder` in tests and docs.
 - Do not introduce new behaviour beyond the plan. Do not touch protected paths ({{protected}}) unless the plan lists them.
 - Re-run the quality gates and make them pass: {{gates}}
 - Do not commit or push. Conductor commits here, merges that commit onto `{{branch}}`, and never pushes. Do not create branches or install global tools.

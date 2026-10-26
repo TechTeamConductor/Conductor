@@ -1,3 +1,4 @@
+import { looksSecret } from '../redact.ts';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
@@ -62,6 +63,16 @@ export function conventionsBlock(files: { name: string; text: string }[]): strin
 
 import { isGraphPlan, itemsOf, sanitizeLine } from './graph.ts';
 
+/** Env/config-name shape for `secrets.sources` (C10): names only, never a value. */
+export const SECRET_SOURCE_RE = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
+/** Slice B (item 9): the plan's Secrets line, built from the planner's claim (names that are not name-shaped are never shown). */
+/** Security B-2: what a source the secret detector flags is shown as (the value itself is never stored). */
+export const HIDDEN_SOURCE = '(hidden)';
+export function secretsLine(p: Pick<Plan, 'secrets'>): string {
+  const names = (p.secrets?.sources ?? []).filter((n) => typeof n === 'string' && (n === HIDDEN_SOURCE || (SECRET_SOURCE_RE.test(n) && !looksSecret(n)))).slice(0, 20);
+  return `Secrets: none included; credentials are read from ${names.length ? names.map((n) => (n === HIDDEN_SOURCE ? n : `\`${n}\``)).join(', ') : 'none'}`;
+}
+
 export function planToMarkdown(p: Plan): string {
   const L: string[] = [];
   L.push(`### Summary`, p.summary, '');
@@ -90,6 +101,7 @@ export function planToMarkdown(p: Plan): string {
     for (const c of p.coverage) L.push(`| ${esc(c.requirement)} | ${esc(c.change)} | ${esc(c.verification)} |`);
     L.push('');
   }
+  L.push(secretsLine(p), '');
   L.push(`*Complexity: ${p.complexity}*`);
   return L.join('\n');
 }

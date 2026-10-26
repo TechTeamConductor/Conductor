@@ -21,6 +21,8 @@ class ScanError extends Error {}
 
 interface Finding {
   commit: string;
+  /** The full commit id (Slice B: the strip-and-fold needs it; reasons still name the short one). */
+  sha: string;
   file: string;
   what: string;
 }
@@ -80,7 +82,7 @@ const WHAT = { shape: 'credential-shaped value', env: 'a value copied from an .e
 async function scanCommit(repo: string, sha: string, values: readonly string[], maxBytes: number, found: Finding[]): Promise<void> {
   const short = sha.slice(0, 10);
   const add = (file: string, what: string) => {
-    if (!found.some((f) => f.commit === short && f.file === file && f.what === what)) found.push({ commit: short, file, what });
+    if (!found.some((f) => f.commit === short && f.file === file && f.what === what)) found.push({ commit: short, sha, file, what });
   };
   // 1. author / committer / message
   const meta = await g(repo, ['show', '-s', '--no-color', '--format=%an%x00%ae%x00%cn%x00%ce%x00%B', sha], 1024 * 1024);
@@ -135,7 +137,7 @@ async function scanRange(repo: string, tip: string, excludeTips: readonly string
   const findings: Finding[] = [];
   for (const [sha, ...parents] of commits) {
     if (!sha || !/^[0-9a-f]{40,64}$/.test(sha)) throw new ScanError('unparseable rev-list output');
-    if (parents.length > 1) findings.push({ commit: sha.slice(0, 10), file: '(merge commit)', what: 'merge commits are not scanned or pushed automatically' });
+    if (parents.length > 1) findings.push({ commit: sha.slice(0, 10), sha, file: '(merge commit)', what: 'merge commits are not scanned or pushed automatically' });
     else await scanCommit(repo, sha, values, maxCommitBytes, findings);
     if (findings.length >= MAX_FINDINGS) break;
   }
@@ -175,4 +177,25 @@ export async function scanBranchForSecrets(worktree: string, baseSha: string, en
   } catch (e) {
     return [`secret scan could not complete (${e instanceof ScanError ? e.message : 'unexpected error'})`];
   }
+}
+
+/** What a finding is about (code constants only; Slice B routes on it, never on agent text). */
+export const FINDING = { meta: '(commit message or author fields)', nameValue: '(a file name)', merge: '(merge commit)', unknown: '(unknown file)', large: 'file larger than 5 MB', secretName: 'secret-style file name' } as const;
+
+/**
+ * Slice B: the same per-commit, fail-closed scan, with structured findings (full commit ids, the file or pseudo-file, what was found).
+ * Findings never contain the secret itself. MAX_FINDINGS still applies; `truncated` says the list may be incomplete.
+ */
+export async function scanRangeFindings(repo: string, tip: string, excludeTips: readonly string[], entries: readonly ScanEnvEntry[]): Promise<{ ok: true; findings: { sha: string; file: string; what: string }[]; truncated: boolean } | { ok: false; reason: string }> {
+  try {
+    const { findings } = await scanRange(repo, tip, excludeTips, entries, DEFAULT_COMMIT_BYTES);
+    return { ok: true, findings: findings.map((f) => ({ sha: f.sha, file: f.file, what: f.what })), truncated: findings.length >= MAX_FINDINGS };
+  } catch (e) {
+    return { ok: false, reason: `secret scan could not complete (${e instanceof ScanError ? e.message : 'unexpected error'})` };
+  }
+}
+
+/** Slice B: does this text hit the scan (credential shape or a secret-like .env value)? For locating file:line and secret-bearing names. */
+export function scanTextHit(text: string, entries: readonly ScanEnvEntry[]): boolean {
+  return textHit(text, secretLikeEnvValues(entries)) !== null;
 }

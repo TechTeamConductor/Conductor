@@ -1,5 +1,8 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { rm } from 'node:fs/promises';
+import { FINDING, scanTextHit } from '../git/branchscan.ts';
+import { foldRange, hitLines, ownFindings, planFor } from './strip.ts';
 import { randomUUID } from 'node:crypto';
 import type {
   AgentResult, Bug, BugRec, GateComparison, GateDef, GateResult, GateRun, ItemRun, LimitInfo, NextStep, Plan,
@@ -15,7 +18,7 @@ import { logger } from '../log.ts';
 import * as W from '../git/worktree.ts';
 import { safeWriteInside } from '../fsutil.ts';
 import * as G from '../git/gates.ts';
-import { gitOk } from '../git/exec.ts';
+import { git, gitOk } from '../git/exec.ts';
 import { scanBranchForSecrets } from '../git/branchscan.ts';
 import type { StageKey } from '../board/lanes.ts';
 import type { WorkItem } from '../board/index.ts';
@@ -39,7 +42,7 @@ import type { MetaFingerprint } from '../git/meta.ts';
 import { DEFAULT_ACCOUNT, type AccountRef } from '../accounts/types.ts';
 import type { PipelineCtx } from './context.ts';
 import { ITEM_NOTE_SCHEMA, PLAN_REVIEW_SCHEMA, PLAN_SCHEMA, VERDICT_SCHEMA } from './schemas.ts';
-import { conventionsBlock, fence, loadTemplate, planToMarkdown, preamble, render, taskBlock } from './prompts.ts';
+import { HIDDEN_SOURCE, SECRET_SOURCE_RE, conventionsBlock, fence, loadTemplate, planToMarkdown, preamble, render, taskBlock } from './prompts.ts';
 import { resolve as resolveStuck, type ResolverHost } from './resolver.ts';
 import { RESOLVER_SCHEMA } from './schemas.ts';
 import * as Rec from './recovery.ts';
@@ -137,6 +140,7 @@ export class Stages {
       statesFor: (r, role) => this.statesFor(r, role),
       onTamper: (k, o) => this.onTamper(k, o),
       buildPath: (r, repo, slot) => this.buildPath(r, repo, slot),
+      stripSecrets: (k, o) => this.stripSecrets(k, o),
       looksOffline: (res) => this.looksOffline(res),
       refundRun: (k) => this.patch(k, (r) => void (r.agentRuns = Math.max(0, r.agentRuns - 1))),
       analysisSlot: (k) => ctx.analysisSlot(ctx.signal(k)),
@@ -307,7 +311,10 @@ export class Stages {
       log.warn(`${key}: resolver failed: ${errMsg(e)}`); // never blocks the park below
     }
     // a Ship hold (origin `ship`) never parks: the card stays Ready with its hold, Ship tries again later and Retry tries now
-    if (origin === 'ship') return;
+    if (origin === 'ship') {
+      if (effectiveRecovery(this.c.cfg())) await this.shipSecretFix(key); // Slice B item 12: the engine's own exclusion, next Ship pass
+      return;
+    }
     // Complete auto: no stop waits for a person. The card waits on the Recovery ladder instead (the class comes from codes, never from text).
     // the resolver's hourly cap is a gate in front of the stop's own code, never a replacement for it (code review A1-1)
     if (effectiveRecovery(this.c.cfg())) return this.toLadder(key, reasonRaw, origin, Rec.codeFor(ladder, cause), hourlyCap);
@@ -602,6 +609,26 @@ export class Stages {
   /** Resolver calls across all cards in the last hour (the cheap check of a `resolver_cap` wait). */
   resolverHourly(now: number): number {
     return this.resolverHost().hourly.count(now);
+  }
+
+  /**
+   * Slice B item 12 (N10, B5): the push scan found a value in commits already on the person's branch, and the resolver did not clear it.
+   * The next Ship pass removes it from what is pushed (engine code) and pushes the cleaned copy ONLY to the conductor/ fallback. The card
+   * says, once and without the value, that the person's local history keeps it and the credential must be rotated.
+   */
+  private async shipSecretFix(key: string): Promise<void> {
+    const run = this.run(key);
+    if (run.status !== 'ready' || run.pushedAt || run.shipHold?.kind !== 'scan_findings' || run.shipSecretFix) return;
+    const secrets = this.c.secretsFor(run);
+    const text = 'A secret-looking value is in commits already on your local branch. Conductor pushes a cleaned copy (without it) only to a conductor/ branch. Your local branch and its history still contain the value: rotate that credential, and do not push or merge that branch by hand. Only the pushed history is clean.';
+    this.patch(key, (r) => {
+      r.shipSecretFix = true;
+      r.shipHold = undefined; // Ship tries again now, with the exclusion
+      r.history.push({ ts: this.c.clock.now(), text });
+      Effects.enqueue(r, 'ship-secret-fix', { kind: 'comment', payload: { body: `🤖 **Secret kept out of the push** — ${text}` } }, secrets);
+    });
+    await this.c.effects.flush(key).catch(() => undefined);
+    this.c.tickSoon();
   }
 
   /**
@@ -1267,6 +1294,9 @@ export class Stages {
       if (!errs.length && p.deliverable === 'answer' && !String(p.answer ?? '').trim()) errs.push('$.answer: required when deliverable is "answer"');
       if (!errs.length && p.deliverable !== 'answer' && !(p.filesToChange?.length > 0)) errs.push('$.deliverable: this plan changes no files — if the task is a question or analysis, set "deliverable" to "answer" and put the full answer in "answer"; otherwise list the files to change');
       if (!errs.length && p.deliverable !== 'answer' && !(p.acceptanceCriteria?.length > 0)) errs.push('$.acceptanceCriteria: needs at least 1 item for a code change');
+      // Slice B (item 9): a new plan must state its Secrets line (old plan files on disk default to "none included")
+      if (!errs.length && (!p.secrets || typeof p.secrets !== 'object' || typeof p.secrets.included !== 'boolean' || !Array.isArray(p.secrets.sources))) errs.push('$.secrets: required — {"included": false, "sources": [names of the environment or config entries the change reads credentials from]}; the plan shows the line "Secrets: none included; credentials are read from <names>"');
+      if (!errs.length && !(p.secrets?.sources ?? []).every((n) => typeof n === 'string' && SECRET_SOURCE_RE.test(n))) errs.push('$.secrets.sources: list environment or config NAMES only (letters, digits, _ . -), never a value');
       if (!errs.length) errs.push(...validateTaskGraph(p, { maxItems: this.c.cfg().pipeline.maxItems })); // a malformed decomposition goes back to the planner once (corrective re-ask), then to a human
       return errs;
     });
@@ -1274,6 +1304,8 @@ export class Stages {
     const plan = called.json as Plan;
     const secretsForRun = this.c.secretsFor(run);
     plan.summary = redact(plan.summary, secretsForRun);
+    // Security B-2: a "name" the secret detector flags (e.g. a token) is hidden, never stored, shown or logged
+    if (plan.secrets) plan.secrets = { included: plan.secrets.included === true, sources: plan.secrets.sources.map((n) => (scanTextHit(n, this.c.scanEntriesFor(run)) || redact(n, secretsForRun) !== n ? HIDDEN_SOURCE : n)).slice(0, 20) };
     if (plan.answer) plan.answer = redact(plan.answer, secretsForRun);
     for (const it of itemsOf(plan)) {
       // agent-derived strings of the decomposition are redacted once, here, before they reach any artifact, card or prompt
@@ -1297,6 +1329,10 @@ export class Stages {
       r.planReviewDone = false;
       r.history.push({ ts: this.c.clock.now(), text: `Plan rev ${r.rev} ready (${plan.complexity}, ${plan.acceptanceCriteria.length} AC)` });
     });
+    if (plan.secrets?.included === true) {
+      // Slice B (item 10): a plan that says it includes a secret value is planned again (the claim never relaxes any scan)
+      return this.toNeedsHuman(key, 'The plan says it includes a secret value. Plans never include one: credentials are referenced by their environment or config name.', 'plan', undefined, undefined, 'plan_secret');
+    }
     if (plan.blocked.is) {
       const qs = plan.blocked.questions.map((q, i) => `${i + 1}. ${q}`).join('\n');
       return this.toNeedsHuman(key, `The planner needs a decision before it can proceed:\n${qs}`, 'plan', `The planner needs your input before it can proceed:\n\n${qs}\n\nAnswer in a comment, then move this card back to **To do**.`, undefined, 'plan_blocked');
@@ -1483,13 +1519,35 @@ export class Stages {
     // crash window: a commit exists beyond what we recorded ⇒ the builder had finished
     const head = await gitOk(run.worktree, ['rev-parse', 'HEAD']).catch(() => '');
     const known = run.commitSha ?? run.baseSha;
-    if (head && head !== known && head !== run.baseSha && !(await this.hasUncommitted(run.worktree))) {
+    if (head && head !== known && head !== run.baseSha && head !== run.crashSkip && !(await this.hasUncommitted(run.worktree))) {
+      // Security B-4: adopt only commits THIS run made (one parent each, this run's "Built by Conductor (...). Plan rev N." marker). Anything
+      // else (a person's commit after a crash) is never adopted, recorded or pushed: the range is remembered as seen and the card plans again.
+      if (!(await this.conductorMade(run.worktree, known, head, run.rev, run.key))) {
+        // not this card's (the person's own work, or another card that landed on the same branch): this is not a crash window for this run.
+        // Never adopted or recorded, so never pushed for this card; the range is remembered and the build simply goes on from the tip.
+        this.patch(key, (r) => {
+          r.crashSkip = head;
+          r.history.push({ ts: this.c.clock.now(), text: 'Commits on your branch beyond this card\'s recorded work were not made by this run, so they are not adopted or pushed.' });
+        });
+      } else {
       const scope = await this.fastPathScopeProblem(run, plan, head);
       if (scope) return this.toNeedsHuman(key, scope, 'build', undefined, undefined, 'scope');
       const ex = this.exemption(key, plan);
       const pb = await postBuildProblem(run.worktree, run.baseSha, ex.paths, this.c.scanEntriesFor(run), known, { deferFixtureShapes: this.c.shipEffective(), notes: ex.notes });
       if (pb) {
         if (this.scheduleFixtureRewrite(key, pb.text, head)) return;
+        if (pb.kind === 'secret' && effectiveRecovery(cfg)) {
+          // Reviewer B-2: these commits are already on the person's branch (never rewritten). A fresh start would find them again forever, so
+          // the range is adopted as seen (commitSha = head, never detected again) and Ship's engine exclusion keeps the value out of the push.
+          const text = 'Found a finished build from before a restart. A secret-looking value is in those commits on your branch: they are kept as they are, and the value is kept out of what Conductor pushes.';
+          this.note(key, 'build', text);
+          this.patch(key, (r) => {
+            r.commitSha = head;
+            r.next = 'verify';
+            r.history.push({ ts: this.c.clock.now(), text });
+          });
+          return;
+        }
         return this.toNeedsHuman(key, pb.text, 'build', undefined, undefined, pb.kind === 'scope' ? 'scope' : 'secret');
       }
       this.note(key, 'build', 'Found a finished build from before a restart — moving on to verification.');
@@ -1498,6 +1556,7 @@ export class Stages {
         r.next = 'verify';
       });
       return;
+      }
     }
     // Builds run in their own detached directories, never in the person's checkout, so uncommitted changes in the repository's own checkout are
     // the PERSON's. They are never backed up, reset or cleaned (the `reset --hard` + `clean -fd` below would delete their untracked files).
@@ -1533,7 +1592,7 @@ export class Stages {
     if (rewriteNote) this.patch(key, (r) => void (r.fixtureRewriteNote = undefined));
     const emptyNote = run.emptyRetryNote;
     if (emptyNote) this.patch(key, (r) => void (r.emptyRetryNote = undefined));
-    const isFix = run.loop > 1 || run.bugs.some((b) => b.status === 'open') || !!rewriteNote;
+    const isFix = run.loop > 1 || run.bugs.some((b) => b.status === 'open') || !!rewriteNote || !!run.stripNote;
     const commonVars = {
       ...(await this.projectBlocks(key, 'builder', plan.filesToChange.map((f) => f.path))),
       preamble: preamble(isFix ? 'fix' : 'build'),
@@ -1558,7 +1617,7 @@ export class Stages {
         bugs: this.bugList(run),
         verifierSummary: this.c.store.readArtifact<Verdict | null>(key, `verdict-${prevLoop}.json`, null)?.summary ?? '',
         gateFailures,
-        commitNote: [run.commitNote ? fence('commit-hook-output', run.commitNote, 4000) : '', rewriteNote ? fence('fixture-rewrite', rewriteNote, 2000) : ''].filter(Boolean).join('\n\n'),
+        commitNote: [run.commitNote ? fence('commit-hook-output', run.commitNote, 4000) : '', rewriteNote ? fence('fixture-rewrite', rewriteNote, 2000) : '', run.stripNote ? fence('secret-strip', run.stripNote, 3000) : ''].filter(Boolean).join('\n\n'),
       });
     }
     this.writePromptAudit(key, `build-${run.loop}`, prompt);
@@ -1595,10 +1654,12 @@ export class Stages {
     for (const n of sel.notes) this.note(key, 'build', redact(n, secrets));
     const release = await this.c.buildSlot(this.c.signal(key));
     if (!release) return;
-    const tip = (await gitOk(run.worktree, ['rev-parse', 'HEAD'])).trim();
+    const personTip = (await gitOk(run.worktree, ['rev-parse', 'HEAD'])).trim();
     const buildWt = this.buildPath(run, repo, 'build');
-    // A commit hook rejects the commit and leaves the files uncommitted. The next attempt continues in that same directory.
-    const reuse = !!run.commitNote && existsSync(buildWt);
+    // A commit hook rejects the commit and leaves the files uncommitted. The next attempt continues in that same directory. So does a secret
+    // strip (Slice B): the builder fixes file:line in the same folder, whose base is the tip it was opened at.
+    const reuse = (!!run.commitNote || !!run.strip) && existsSync(buildWt);
+    const tip = reuse && run.strip ? run.strip.base : personTip;
     try {
     if (!reuse) await W.openDetachedBuild(repo, buildWt, tip);
     const out = await runBuild({
@@ -1644,6 +1705,12 @@ export class Stages {
         }
         if (this.scheduleFixtureRewrite(key, out.reason)) return;
         if (out.code === 'setup') this.patch(key, (r) => void (r.agentRuns = Math.max(0, r.agentRuns - 1))); // nothing started: no run spent
+        if (effectiveRecovery(cfg) && (out.code === 'commit_guard' || (out.code === 'secret' && out.sha))) {
+          // Slice B: strip and fold BEFORE landing (never a placeholder wait)
+          const st = await this.stripSecrets(key, { buildWt, base: tip, ...(out.guard ? { guard: out.guard } : {}), ...(out.sha ? { sha: out.sha } : {}) });
+          if (st.kind === 'land') return await this.landStripped(key, repo, run, st.sha, st.text);
+          return;
+        }
         return this.toNeedsHuman(key, out.reason, 'build', undefined, undefined, Rec.heldCode(out.code));
       }
       case 'failed':
@@ -1662,6 +1729,11 @@ export class Stages {
           const selfProblem = await postBuildProblem(buildWt, run.baseSha, ex.paths, this.c.scanEntriesFor(run), tip, { deferFixtureShapes: this.c.shipEffective(), notes: ex.notes });
           if (selfProblem) {
             if (this.scheduleFixtureRewrite(key, selfProblem.text)) return;
+            if (effectiveRecovery(cfg) && selfProblem.kind === 'secret') {
+              const st = await this.stripSecrets(key, { buildWt, base: tip, sha: headNow });
+              if (st.kind === 'land') return await this.landStripped(key, repo, run, st.sha, st.text);
+              return;
+            }
             return this.toNeedsHuman(key, selfProblem.text, 'build', undefined, undefined, selfProblem.kind === 'scope' ? 'scope' : 'secret');
           }
           const selfScope = await this.fastPathScopeProblem(run, plan, headNow);
@@ -1710,6 +1782,8 @@ export class Stages {
         this.patch(key, (r) => {
           r.commitSha = landed.sha;
           r.commitNote = undefined;
+          r.strip = undefined;
+          r.stripNote = undefined;
           r.next = 'verify';
           r.history.push({ ts: this.c.clock.now(), text: `Build ${run.loop}: ${out.files.length} file(s) committed (${landed.sha.slice(0, 7)})` });
         });
@@ -1718,11 +1792,153 @@ export class Stages {
     }
     } finally {
       const after = this.run(key);
-      const keep = !!after.commitNote && after.next === 'build' && after.status !== 'needs_human' && !Rec.waiting(after); // a ladder wait drops the folder like a park
+      const keep = (!!after.commitNote || !!after.strip) && after.next === 'build' && after.status !== 'needs_human' && !Rec.waiting(after); // a ladder wait drops the folder like a park
       // a tampered folder that had to be kept (D5) is never removed
       if (!keep && !(after.keptBuildFolders ?? []).includes(buildWt)) await W.removeDetachedBuild(repo.path, buildWt).catch(() => undefined);
       release();
     }
+  }
+
+  /**
+   * Slice B (plan items 11–12; N10, N11; Reviewer R4, A3-1): a secret-looking value (or a file too large) in the build folder, BEFORE landing.
+   * - Not committed yet (the commit guard refused): a secret-style or too-large file is left out of the folder; a value in a file goes to the
+   *   builder as a fix task that names file:line only, never the value. The next attempt runs in the SAME folder.
+   * - Committed in the folder: while a flagged file still carries the value at the folder's head, the builder fixes file:line; then the
+   *   folder's OWN commits (from `base`, the tip the folder was opened at) are rebuilt with plumbing: the fix is folded into the commit that
+   *   introduced the value, a secret-bearing message/author is replaced, a secret-bearing file name is renamed, a too-large file is dropped.
+   *   Nothing on the person's branch or on any branch/remote is rewritten. The rebuilt range is scanned again and must pass.
+   * - Findings only in commits already on the person's branch do not block landing: Ship removes them from what is pushed (item 12).
+   * After 2 fix tasks that did not remove the value, or a fold that cannot be done, the card gets R-fresh (`secret_unstripped`).
+   */
+  private async stripSecrets(key: string, o: { buildWt: string; base: string; sha?: string; guard?: W.GuardFinding[] }): Promise<{ kind: 'handled' } | { kind: 'land'; sha: string; text: string }> {
+    const run = this.run(key);
+    const entries = this.c.scanEntriesFor(run);
+    const tries = run.strip?.tries ?? 0;
+    const secrets = this.c.secretsFor(run);
+    const fresh = async (why: string, notSecret = false): Promise<{ kind: 'handled' }> => {
+      this.patch(key, (r) => {
+        r.strip = undefined;
+        r.stripNote = undefined;
+      });
+      // a too-large file is never called a secret (Reviewer A3-1)
+      await this.toNeedsHuman(key, why, 'build', undefined, undefined, notSecret ? 'unclassified' : 'secret_unstripped');
+      return { kind: 'handled' };
+    };
+    const fixTask = async (places: string[], left: string[], large: string[]): Promise<{ kind: 'handled' }> => {
+      if (tries >= 2) return places.length || left.length ? fresh('A secret-looking value was still there after two fix tasks.') : fresh('A file too large to commit came back after it was left out twice.', true);
+      const lines = [
+        places.length ? `Remove the secret-looking value at: ${places.join(', ')}. Reference the credential only by its environment or config name; use a placeholder in tests and docs.` : '',
+        left.length ? `Left out of the change (a secret-style file name such as .env): ${left.join(', ')}. Do not add such files; reference values by name.` : '',
+        large.length ? `Left out of the change because it is too large to commit: ${large.join(', ')}. Do not add it again.` : '',
+      ].filter(Boolean);
+      this.patch(key, (r) => {
+        r.strip = { base: o.base, tries: tries + 1 };
+        r.stripNote = truncate(redact(lines.join('\n'), secrets), 3000);
+        r.next = 'build';
+        r.history.push({ ts: this.c.clock.now(), text: truncate(redact(`Before landing: ${places.length ? `fix task for ${places.length} place(s)` : ''}${left.length ? ` ${left.length} secret-style file(s) left out` : ''}${large.length ? ` ${large.length} too-large file(s) left out (not a secret)` : ''}`.trim(), secrets), 300) });
+      });
+      this.note(key, 'build', places.length ? 'A secret-looking value was found before landing. The builder is asked to remove it (file and line only; the value is never shown).' : 'A file was left out of the change before landing.');
+      return { kind: 'handled' };
+    };
+    if (o.guard) {
+      // not committed: leave out names and too-large files in the folder; ask the builder to fix values (file:line)
+      if (o.guard.some((g) => g.kind === 'diff')) return fresh('The change was too large to scan for secrets.');
+      const left: string[] = [];
+      const large: string[] = [];
+      const places: string[] = [];
+      for (const g of o.guard) {
+        if (g.kind === 'name' || g.kind === 'large') {
+          if ((await git(o.buildWt, ['cat-file', '-e', `HEAD:${g.path}`])).code === 0) await git(o.buildWt, ['checkout', 'HEAD', '--', g.path]);
+          else await rm(join(o.buildWt, g.path), { force: true }).catch(() => undefined);
+          (g.kind === 'large' ? large : left).push(g.path);
+        } else if (g.kind === 'content') {
+          let text = '';
+          try {
+            text = readFileSync(join(o.buildWt, g.path), 'utf8');
+          } catch {
+            /* vanished */
+          }
+          const ls = hitLines(text, entries);
+          places.push(...(ls.length ? ls.map((n) => `${g.path}:${n}`) : [g.path]));
+        }
+      }
+      return fixTask(places, left, large);
+    }
+    const head = o.sha!;
+    const own = await ownFindings(o.buildWt, o.base, head, entries);
+    if (!own.ok) return fresh(`The secret scan could not complete (${own.why}).`);
+    if (!own.hits.length) {
+      // only commits already on the person's branch carry it: landing adds nothing new; Ship keeps it out of what is pushed (item 12)
+      return { kind: 'land', sha: head, text: 'A secret-looking value is in commits already on your branch; it is kept out of what Conductor pushes.' };
+    }
+    // a flagged file that still carries the value at the folder's head: the builder fixes it first (file:line only)
+    const places: string[] = [];
+    for (const h of own.hits) {
+      if (h.file.startsWith('(') || h.what === FINDING.large || h.what === FINDING.secretName) continue;
+      const text = await gitOk(o.buildWt, ['show', `${head}:${h.file}`]).catch(() => '');
+      for (const n of hitLines(text, entries)) places.push(`${h.file}:${n}`);
+    }
+    if (places.length) return fixTask([...new Set(places)], [], []);
+    const pl = await planFor(o.buildWt, own.hits, entries, { message: `${run.key}: Conductor build (message replaced: it contained a secret-looking value)`, name: 'Conductor', email: 'conductor@localhost' });
+    if (!pl.ok) return fresh(pl.why);
+    const personHead = (await gitOk(run.worktree, ['rev-parse', 'HEAD']).catch(() => '')).trim();
+    if (!/^[0-9a-f]{40}$/.test(personHead)) return fresh('Your checked-out commit could not be read, so Conductor rewrites nothing.'); // Security B-1: fail closed
+    const folded = await foldRange(o.buildWt, o.base, head, pl.plan, personHead);
+    if (!folded.ok) return fresh(`The value could not be removed from this card's own commits (${folded.why}).`);
+    if (folded.tip === o.base) return fresh('Nothing was left after the secret-looking value was removed.');
+    const again = await ownFindings(o.buildWt, o.base, folded.tip, entries);
+    if (!again.ok || again.hits.length) return fresh('The secret scan still blocks the rebuilt commits.');
+    const large = pl.large;
+    const authorNote = pl.plan.meta ? '; a commit message and author that carried the value were replaced (the author is "Conductor" on your local branch; Ship re-authors it as you when it pushes)' : '';
+    const text = `Before landing, Conductor removed a secret-looking value from this card's own commits (scan clean, nothing on your branch rewritten)${authorNote}${large.length ? `; left out, too large to commit (not a secret): ${large.slice(0, 4).join(', ')}` : ''}.`;
+    return { kind: 'land', sha: folded.tip, text: redact(text, secrets) };
+  }
+
+  /** Land a commit the strip produced (or found clean) exactly like a normal build commit. */
+  private async landStripped(key: string, repo: RepoConfig, run: Run, sha: string, text: string): Promise<void> {
+    const landed = await this.land(key, repo.path, sha);
+    if (!landed.ok) {
+      this.patch(key, (r) => {
+        r.strip = undefined;
+        r.stripNote = undefined;
+      });
+      return this.toNeedsHuman(key, landed.detail, 'build', undefined, undefined, 'landing'); // S13: Slice C
+    }
+    this.patch(key, (r) => {
+      r.commitSha = landed.sha;
+      r.commitNote = undefined;
+      r.strip = undefined;
+      r.stripNote = undefined;
+      r.next = 'verify';
+      r.history.push({ ts: this.c.clock.now(), text: `Build ${run.loop}: committed (${landed.sha.slice(0, 7)}). ${text}` });
+    });
+    this.note(key, 'build', text);
+    this.refreshContextSoon(key);
+  }
+
+  /** Security B-4: every commit in `from..to` has exactly one parent and carries this run's commit marker (the text `commitAll` writes). */
+  private async conductorMade(cwd: string, from: string, to: string, rev: number, key: string): Promise<boolean> {
+    // Security B-5: the commit must belong to THIS card: its subject starts with `<KEY>: `, and no other run records or owns it
+    const others = new Set<string>();
+    for (const r of this.c.store.list()) {
+      if (r.key === key) continue;
+      for (const x of [r.commitSha, r.shipSha, r.pushedSha, ...(r.landedShas ?? []), ...(r.graph?.items ?? []).map((i) => i.commitSha)]) if (typeof x === 'string') others.add(x);
+    }
+    const subjectOk = (msg: string): boolean => msg.startsWith(`${key}: `);
+    const listed = await git(cwd, ['rev-list', '--parents', '--max-count=201', to, '--not', from]);
+    if (listed.code !== 0) return false;
+    const rows = listed.stdout.split('\n').map((l) => l.trim().split(' ')).filter((x) => x[0]);
+    if (!rows.length || rows.length > 200) return false;
+    // a plan revision of THIS run (a fresh start raises the revision; an earlier revision's commit is still this run's)
+    const marker = /\n\nBuilt by Conductor \([^)\n]{1,80}\)\. Plan rev (\d{1,6})\.(\n|$)/;
+    for (const row of rows) {
+      if (row.length !== 2) return false;
+      const msg = await git(cwd, ['log', '-1', '--no-color', '--format=%B', row[0]!]);
+      const m = msg.code === 0 ? marker.exec(msg.stdout) : null;
+      if (!m || Number(m[1]) < 1 || Number(m[1]) > rev) return false;
+      if (!subjectOk(msg.stdout) || others.has(row[0]!)) return false;
+    }
+    return true;
   }
 
   /** The plan-time refresh can finish before the build commit lands. Scan again so the stored context matches the branch. */

@@ -53,6 +53,15 @@ export const PLAN_SCHEMA: Schema = {
       },
     },
     complexity: { type: 'string', enum: ['S', 'M', 'L'] },
+    // Slice B (item 10): the planner's CLAIM only. It never relaxes, skips or shortens any scan (N11). `included: true` is re-planned.
+    secrets: {
+      type: 'object',
+      required: ['included', 'sources'],
+      properties: {
+        included: { type: 'boolean', description: 'always false: a plan never includes a secret value' },
+        sources: { ...strArr, description: 'environment or config NAMES the change reads credentials from (never a value)' },
+      },
+    },
     taskGraph: {
       type: 'object',
       description: 'OPTIONAL decomposition. Omit it for a small, single-purpose change. Use it only when the work has several separable parts that depend on each other (medium: 2–6 items, large: up to 12).',

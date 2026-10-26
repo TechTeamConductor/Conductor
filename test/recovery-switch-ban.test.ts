@@ -136,7 +136,8 @@ test('A2 (D5, R2, mutation-checked): a single build tool gets ONE retry in a new
   const clock = new TestClock(10_000_000);
   const h = await harness('complete-auto', { clock });
   try {
-    h.scenario({ cursor: { '*': { build: [{ tamperGuard: true }, { tamperGuard: true }, {}] } } });
+    // the new card (ENG-2) builds cleanly once the ban is lifted (Slice B B-5: it no longer adopts ENG-1's landed commit as its own)
+    h.scenario({ cursor: { 'ENG-1': { build: [{ tamperGuard: true }, { tamperGuard: true }, {}] }, '*': { build: [{}] } } });
     const key = h.issue('Guard tamper');
     await h.settle();
     assert.equal(builds(h), 2, 'the first tamper got one fresh retry, the second banned the tool');

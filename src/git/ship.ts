@@ -34,7 +34,7 @@ export type ScanResult = { ok: true } | { ok: false; reason: string; commits: st
 export type ScanFn = (opts: { repoRoot: string; tip: string; excludeTips: string[]; envEntries: EnvEntry[]; maxCommitBytes?: number }) => Promise<ScanResult>;
 /** sha (as it is in the range when asked) -> { repo path -> new content, or null to delete the file }. */
 export type FixtureEdits = Record<string, Record<string, string | null>>;
-export type FixtureRewriteFn = (ctx: { repoRoot: string; reason: string; commits: string[]; files: string[] }) => Promise<FixtureEdits | null>;
+export type FixtureRewriteFn = (ctx: { repoRoot: string; reason: string; commits: string[]; files: string[]; /** Slice B: every commit that would be pushed, oldest first (full ids) */ range: string[] }) => Promise<FixtureEdits | null>;
 
 export interface ShipInput {
   repoRoot: string;
@@ -60,6 +60,14 @@ export interface ShipInput {
   fixtureRewrite?: FixtureRewriteFn;
   /** Runs after persist, immediately BEFORE the push. A string is a hold reason: nothing is pushed (git config/hooks moved, a builder started, ...). */
   beforePush?: () => Promise<string | null> | string | null;
+  /**
+   * Slice B (N10; the minimal forced-fallback flag that Slice C completes): never push to the checked-out branch, only to the conductor/
+   * fallback. Set when the pushed commits are a cleaned copy of commits on the person's branch, so the remote branch they track never moves
+   * to history their local branch does not have.
+   */
+  forceFallback?: boolean;
+  /** Slice B: a replacement message for an unpublished Conductor commit whose message carries a secret-looking value (null = keep). */
+  messageFor?: (sha: string, message: string) => string | null;
 }
 
 /**
@@ -245,7 +253,7 @@ export async function validateTarget(repoRoot: string, remote: string, target: s
  * Pick the branch to push `tip` to. Direct (the checked-out branch) unless it is detached, protected, invalid, the live default branch, or the remote
  * branch would not fast-forward; then conductor/<name|KEY>. Never a force; a fallback that itself would not fast-forward holds.
  */
-async function chooseTarget(root: string, info: RemoteInfo, branch: string | null, key: string, tip: string): Promise<{ ok: true; t: Target; fallback: boolean } | Hold> {
+async function chooseTarget(root: string, info: RemoteInfo, branch: string | null, key: string, tip: string, forceFallback = false): Promise<{ ok: true; t: Target; fallback: boolean } | Hold> {
   const contains = async (liveTip: string): Promise<'same' | 'ff' | 'published' | 'diverged'> => {
     if (liveTip === tip) return 'same';
     if (!(await hasObject(root, liveTip))) return 'diverged';
@@ -257,7 +265,7 @@ async function chooseTarget(root: string, info: RemoteInfo, branch: string | nul
     if (SHA_RE.test(a) && a === b) return 'published';
     return 'diverged';
   };
-  if (branch && !directTargetRefusal(branch) && !isDefaultBranch(info, branch) && (await refOk(root, branch))) {
+  if (!forceFallback && branch && !directTargetRefusal(branch) && !isDefaultBranch(info, branch) && (await refOk(root, branch))) {
     const t = targetOf(info, branch);
     if (!t.liveTip || (await contains(t.liveTip)) !== 'diverged') return { ok: true, t, fallback: false };
   }
@@ -396,6 +404,7 @@ async function replay(
   developer: Person | null | undefined,
   edits: FixtureEdits,
   keyFor?: (sha: string, message: string) => string | null,
+  messageFor?: (sha: string, message: string) => string | null,
 ): Promise<Replayed | string> {
   const map: Record<string, string> = {};
   let newParent: string | null = null;
@@ -404,7 +413,8 @@ async function replay(
     const oldParent = c.parents[0]!;
     const authorAgent = isAgentIdentity(c.an, c.ae, developer);
     const committerAgent = isAgentIdentity(c.cn, c.ce, developer);
-    const msg = withTicketKey(cleanMessage(c.message), keyFor?.(c.sha, c.message));
+    const replaced = messageFor?.(c.sha, c.message) ?? null;
+    const msg = withTicketKey(cleanMessage(replaced ?? c.message), keyFor?.(c.sha, c.message));
     const dirty = msg.trimEnd() !== c.message.replace(/\r\n/g, '\n').trimEnd();
     const edit = edits[c.sha];
     const own = authorAgent || committerAgent || dirty || !!edit;
@@ -490,7 +500,7 @@ async function prepareUnlocked(input: ShipInput): Promise<PrepareResult> {
   if (!insp.ok) return insp;
   const tipRef = (await git(root, ['rev-parse', '--verify', '--quiet', `${input.tip ?? 'HEAD'}^{commit}`])).stdout.trim();
   if (!SHA_RE.test(tipRef)) return hold('There is nothing to ship: the commit to push does not exist.');
-  const chosen = await chooseTarget(root, insp.info, branch, input.key, tipRef);
+  const chosen = await chooseTarget(root, insp.info, branch, input.key, tipRef, input.forceFallback === true);
   if (!chosen.ok) return chosen;
   const t = chosen.t;
   const owners = input.owners ?? {};
@@ -556,7 +566,7 @@ async function prepareUnlocked(input: ShipInput): Promise<PrepareResult> {
     for (const c of pending) {
       for (const p of publishedTips) if (p === c.sha || (await isAncestor(root, c.sha, p))) return `${nameOf(c.sha, owners, back)} is already on the remote, so it cannot be rewritten.`;
     }
-    const out = await replay(root, infos!, me.person, developer, edits, keyFor);
+    const out = await replay(root, infos!, me.person, developer, edits, keyFor, input.messageFor);
     if (typeof out === 'string') return out;
     fold(out.map);
     finalTip = out.tip;
@@ -588,7 +598,7 @@ async function prepareUnlocked(input: ShipInput): Promise<PrepareResult> {
     // fixup the introducing Conductor-only commit; the secret commit leaves the range
     let edits: FixtureEdits | null = null;
     try {
-      edits = await input.fixtureRewrite({ repoRoot: root, reason: redact(scanned.reason), commits: scanned.commits, files: scanned.files });
+      edits = await input.fixtureRewrite({ repoRoot: root, reason: redact(scanned.reason), commits: scanned.commits, files: scanned.files, range: infos.map((c) => c.sha) });
     } catch {
       edits = null;
     }

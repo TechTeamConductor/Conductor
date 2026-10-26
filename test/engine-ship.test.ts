@@ -481,35 +481,37 @@ test('a credential-shaped string in a test file: passes locally, is caught at Sh
   }
 });
 
-test('a fixture the builder does not fix holds Ship on the second pass: the card stays Ready, nothing is pushed, dependants fall back', async () => {
+test('a fixture the builder does not fix: Ship holds on the second pass, then (Slice B) the engine keeps it out of the push and pushes a cleaned copy to the conductor/ fallback only; the card stays Ready until pushed', async () => {
   const w = await world();
   const { h } = w;
   try {
     h.scenario({ cursor: { '*': { build: [writes('test/auth.test.mjs', `export const token = "${FAKE_TOKEN}";\n`), writes('test/other.test.mjs', 'export const x = 1;\n')] } } });
     const first = h.issue('Add auth tests');
     const second = h.board.user.createItem({ projectId: h.projectId, title: 'second', dependsOn: [h.board.item(first)!.id] }).key;
-    await until(h, () => !!h.store.get(second) && h.store.get(second)!.status !== 'queued' && h.store.get(second)!.status !== 'running', 80);
+    await until(h, () => !!h.store.get(first)?.pushedAt, 160);
     const run = h.run(first);
     assert.equal(run.status, 'ready');
-    assert.match(run.shipHold?.reason ?? '', /secret scan blocked the push/);
-    assert.doesNotMatch(run.shipHold?.reason ?? '', new RegExp(FAKE_TOKEN));
     assert.equal(run.shipFixtureRewrites, 1);
-    assert.deepEqual(w.pushes(), []);
-    assert.equal(w.remoteTip(), '');
+    assert.equal(run.shipSecretFix, true);
+    assert.match(run.pushedBranch ?? '', /^conductor\//, 'pushed only to the conductor/ fallback');
+    assert.equal(w.remoteTip(), '', 'the checked-out branch\'s remote branch never moved');
+    assert.equal(tgit(w.bare, 'log', '--all', '--format=%H', '-S', FAKE_TOKEN), '', 'no pushed commit carries the value');
+    assert.match(tgit(h.repoDir, 'log', '--format=%H', '-S', FAKE_TOKEN), /[0-9a-f]{40}/, 'the person\'s local history keeps it (documented)');
   } finally {
     await h.cleanup();
   }
 });
 
-test('a secret in a source (non-test) file still stops at the local commit, exactly as before (A1: Complete auto waits on the Recovery ladder instead of parking)', async () => {
+test('a secret in a source (non-test) file never reaches a commit (Slice B: the commit guard refuses, two fix tasks, then R-fresh); nothing is pushed', async () => {
   const w = await world();
   const { h } = w;
   try {
     h.scenario({ cursor: { '*': { build: [writes('src/leak.mjs', `export const token = "${FAKE_TOKEN}";\n`)] } } });
     const key = h.issue('Leak');
     await h.settle();
-    recovering(h.run(key));
-    assert.match(h.run(key).recovery!.reason, /refused to commit/, 'the commit guard itself refuses (the branch scan is a second line)');
+    recovering(h.run(key), 'secret_unstripped');
+    assert.ok(h.run(key).history.some((l) => /^Before landing: fix task for 1 place/.test(l.text)));
+    assert.equal(tgit(h.repoDir, 'log', '--all', '--format=%H', '-S', FAKE_TOKEN), '', 'never committed anywhere');
     assert.deepEqual(w.pushes(), []);
   } finally {
     await h.cleanup();

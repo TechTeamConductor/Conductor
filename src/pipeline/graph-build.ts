@@ -93,6 +93,8 @@ export interface GraphHost {
   statesFor(run: Run, role: Role): States;
   /** D5: a typed tamper from the envelope (ban count, discard the attempt, continue or wait). */
   onTamper(key: string, o: { provider: ProviderId; code: TamperCode; reason: string; metaRestored?: boolean; metaBefore?: MetaFingerprint; buildWt: string }): Promise<void>;
+  /** Slice B: strip a secret-looking value before landing (fix task, fold, rescan); `land` gives the clean commit to land. */
+  stripSecrets(key: string, o: { buildWt: string; base: string; sha?: string; guard?: W.GuardFinding[] }): Promise<{ kind: 'handled' } | { kind: 'land'; sha: string; text: string }>;
   /** The item's build folder: `<key>--<id>`, or a new `<id>-<n>` when a tampered folder had to be kept there. */
   buildPath(run: Run, repo: RepoConfig, slot: string): string;
 }
@@ -449,9 +451,10 @@ export class GraphBuilder {
     // The repository checkout is not written by the builder. The commit is merged onto it when the item succeeds.
     const release = await h.buildSlot(key);
     if (!release) return;
-    const startHead = (await gitOk(run.worktree, ['rev-parse', 'HEAD'])).trim();
     const wt = h.buildPath(run, repo, id);
-    const reuse = !!run.commitNote && existsSync(wt);
+    // a hook-rejected commit or a Slice B secret strip continues in the same folder, on the base that folder was opened at
+    const reuse = (!!run.commitNote || !!run.strip) && existsSync(wt);
+    const startHead = reuse && run.strip ? run.strip.base : (await gitOk(run.worktree, ['rev-parse', 'HEAD'])).trim();
     try {
       if (!reuse) await W.openDetachedBuild(repo, wt, startHead);
     const nonce = newNonce();
@@ -486,7 +489,7 @@ export class GraphBuilder {
       gates: repo.gates.length ? repo.gates.map((g) => `\`${g.cmd}\``).join(', ') : '(none detected)',
       baselineFailing,
       gateFailures: cur.feedback ? fence('gate-output', cur.feedback, 4_000) : '',
-      commitNote: [run.commitNote ? fence('commit-hook-output', run.commitNote, 4_000) : '', rewriteNote ? fence('fixture-rewrite', rewriteNote, 2_000) : ''].filter(Boolean).join('\n\n'),
+      commitNote: [run.commitNote ? fence('commit-hook-output', run.commitNote, 4_000) : '', rewriteNote ? fence('fixture-rewrite', rewriteNote, 2_000) : '', run.stripNote ? fence('secret-strip', run.stripNote, 3_000) : ''].filter(Boolean).join('\n\n'),
     });
     h.writePromptAudit(key, `build-${id}-${cur.loop}`, prompt);
 
@@ -545,6 +548,24 @@ export class GraphBuilder {
           return await h.onTamper(key, { provider: cand.id, code: out.code, reason: out.reason, metaRestored: out.metaRestored, metaBefore: out.metaBefore, buildWt: wt }); // awaited: the finally removes the folder
         }
         if (this.queueFixtureRewrite(key, id, out.reason)) return;
+        if (effectiveRecovery(h.c.cfg()) && (out.code === 'commit_guard' || (out.code === 'secret' && out.sha))) {
+          // Slice B: strip and fold BEFORE landing (builds inside one task graph run one at a time, so the run-level strip state is this item's)
+          this.setItem(key, id, (x) => {
+            x.state = 'pending';
+            x.startHead = undefined;
+            x.nonce = undefined;
+          });
+          const st = await h.stripSecrets(key, { buildWt: wt, base: startHead, ...(out.guard ? { guard: out.guard } : {}), ...(out.sha ? { sha: out.sha } : {}) });
+          if (st.kind !== 'land') return;
+          this.setItem(key, id, (x) => void (x.state = 'running'));
+          h.patch(key, (r) => {
+            r.strip = undefined;
+            r.stripNote = undefined;
+          });
+          h.note(key, 'build', st.text);
+          const files = (await gitOk(wt, ['diff', '--name-only', '-z', startHead, st.sha])).split('\0').filter(Boolean);
+          return void (await this.finishItem(key, id, st.sha, files, plan, 'built', startHead, wt));
+        }
         this.setItem(key, id, (x) => {
           x.state = 'pending';
           x.startHead = undefined;
@@ -604,7 +625,7 @@ export class GraphBuilder {
       this.landRelease.get(key)?.get(id)?.();
       const after = h.run(key);
       const kept = after.graph?.items.find((i) => i.id === id);
-      const keep = !!after.commitNote && kept?.state === 'pending';
+      const keep = (!!after.commitNote || !!after.strip) && kept?.state === 'pending';
       if (!keep && !(after.keptBuildFolders ?? []).includes(wt)) await W.removeDetachedBuild(repo.path, wt).catch(() => undefined); // a kept tampered folder is never removed
       release();
     }

@@ -24,7 +24,7 @@ The implementation plan below has been **approved by the Conductor pipeline** (p
 ## Rules
 - Implement exactly the plan. Keep changes minimal and consistent with the surrounding code and conventions. Do not refactor unrelated code.
 - Do not modify protected paths ({{protected}}) unless the plan explicitly lists them.
-- Add or adjust tests as the plan's testing section says. In tests and fixtures, never write real tokens or credential-shaped strings (`ghp_`, `sk-`, `eyJ` JWTs, PEM private keys). Use obvious placeholders such as `token-placeholder`.
+- Add or adjust tests as the plan's testing section says. In tests and fixtures, never write real tokens or credential-shaped strings (`ghp_`, `sk-`, `eyJ` JWTs, PEM private keys). Use obvious placeholders such as `token-placeholder`. Never hard-code a credential, token, key, password or `.env` value anywhere (source, config, tests, docs, commit messages or file names). Reference credentials only by their environment variable or config name, and use obvious placeholders such as `token-placeholder` in tests and docs.
 - Do not commit, push, or create branches. Conductor commits here, merges that commit onto `{{branch}}`, and never pushes. Stay inside this directory.
 - Run the quality gates while you work and fix failures you caused: {{gates}}
 {{#baselineFailing}}

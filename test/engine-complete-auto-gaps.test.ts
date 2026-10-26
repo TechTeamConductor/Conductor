@@ -258,7 +258,7 @@ test('T4: crash-adopt with a .techteam/ file passes; with a .github file it hold
       mkdirSync(dirname(join(h.repoDir, file)), { recursive: true });
       writeFileSync(join(h.repoDir, file), 'x\n');
       git(h.repoDir, 'add', '-A');
-      git(h.repoDir, 'commit', '-q', '-m', 'ENG-1: adopted');
+      git(h.repoDir, 'commit', '-q', '-m', 'ENG-1: adopted\n\nBuilt by Conductor (Cursor). Plan rev 1.'); // Security B-4: only a commit this run made is adopted
       h.store.update(key, (r) => { r.status = 'queued'; r.next = 'build'; r.commitSha = undefined; });
       await h.settle();
       const r = h.run(key);
@@ -401,24 +401,23 @@ test('T7: a scan-findings Ship hold goes to the resolver as a registered job; ex
   }
 });
 
-test('C1: retry_stage{ship} really re-verifies and reaches Ship again; the second hold is not sent to the resolver again and the card stays Ready', async () => {
+test('C1: retry_stage{ship} really re-verifies and reaches Ship again; the second hold is not sent to the resolver again (Slice B: the engine then keeps the value out of the push and pushes a cleaned copy to the conductor/ fallback only)', async () => {
   const h = await harness('complete-auto', { remote: true });
   try {
     h.scenario({ ...tokenBuilds(), claude: { '*': { resolver: [reply({ action: 'retry_stage', origin: 'ship' })] } } });
     const key = h.issue('Add auth tests');
-    await until(h, () => {
-      const r = h.store.get(key);
-      return !!r && (r.resolverUsed ?? 0) >= 1 && r.status === 'ready' && r.shipHold?.kind === 'scan_findings' && !h.engine.isRunning(key);
-    }, 120);
+    await until(h, () => !!h.store.get(key)?.pushedAt, 160);
     const r = h.run(key);
     const verifies = h.calls().filter((c) => c.who === 'claude' && c.stage === 'verify').length;
     assert.equal(verifies, 3, 'verify after the build, after the fixture rewrite, and once more after retry_stage{ship}');
     assert.ok(lines(h, key).some((l) => l.startsWith('Resolver (ship_scan): retrying verify')));
     assert.equal(resolverCalls(h).length, 1, 'the (ship_scan, ship) pair is spent');
-    assert.equal(r.status, 'ready');
-    assert.equal(r.pushedAt, undefined);
     assert.equal(r.needsHuman, undefined, 'a Ship hold never parks the card');
-    assert.equal(remoteTip(h), '');
+    assert.equal(r.shipSecretFix, true);
+    assert.match(r.pushedBranch ?? '', /^conductor\//, 'the cleaned copy goes only to the conductor/ fallback');
+    assert.equal(remoteTip(h), '', 'the checked-out branch\'s remote branch never moved');
+    assert.equal(git(bareOf(h), 'log', '--all', '--format=%H', '-S', FAKE_TOKEN), '', 'no pushed commit carries the value');
+    assert.ok(lines(h, key).some((l) => /rotate that credential/.test(l)));
   } finally {
     await h.cleanup();
   }

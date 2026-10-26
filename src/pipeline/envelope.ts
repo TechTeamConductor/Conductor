@@ -68,7 +68,7 @@ export type HeldCode = TamperCode | 'isolation_pre' | /** builder not eligible, 
 export type BuildOutcome =
   /** needs a human (Per settings); nothing was committed by Conductor. `code` names tamper / pre-start isolation; `metaRestored` = the git
    *  settings and hooks were compared again after the restore and match the pre-run snapshot. */
-  | { kind: 'held'; reason: string; code?: HeldCode; metaRestored?: boolean; /** tamper only: the pre-run git settings/hooks, kept for the repo quarantine's cheap check */ metaBefore?: MetaFingerprint }
+  | { kind: 'held'; reason: string; code?: HeldCode; metaRestored?: boolean; /** tamper only: the pre-run git settings/hooks, kept for the repo quarantine's cheap check */ metaBefore?: MetaFingerprint; /** commit_guard: what the guard found per path */ guard?: W.GuardFinding[]; /** scope/secret after a commit: the build folder's commit */ sha?: string }
   | { kind: 'failed'; res: AgentResult; provider: ProviderId } // the provider returned an error result (limit / aborted / spawn / agent …)
   | { kind: 'nothing'; res: AgentResult } // the builder produced no change for Conductor to commit
   | { kind: 'hook'; detail: string } // the repository's commit hook rejected the build (feedback for the next loop)
@@ -234,7 +234,7 @@ export async function runBuild(i: BuildInput): Promise<BuildOutcome> {
   const committed = await W.commitAll({ worktree: i.worktree, message: `${i.subject}\n\nBuilt by Conductor (${label}). Plan rev ${i.rev}.${i.trailer ? `\n${i.trailer.replace(/[\r\n]+/g, ' ')}` : ''}`, secrets: i.secrets, ...(i.deferFixtureShapes ? { deferFixtureShapes: true } : {}) });
   if (!committed.ok) {
     if (committed.reason === 'nothing') return { kind: 'nothing', res: res! };
-    if (committed.reason === 'guard') return { kind: 'held', code: 'commit_guard', reason: `Conductor refused to commit: ${committed.detail}. Nothing was committed.` };
+    if (committed.reason === 'guard') return { kind: 'held', code: 'commit_guard', guard: committed.found ?? [], reason: `Conductor refused to commit: ${committed.detail}. Nothing was committed.` };
     if (committed.reason === 'hook') return { kind: 'hook', detail: committed.detail };
     return { kind: 'held', code: 'commit_failed', reason: `Could not commit the build: ${committed.detail}` };
   }
@@ -258,7 +258,7 @@ export async function runBuild(i: BuildInput): Promise<BuildOutcome> {
       }
     }
   }
-  if (problem) return { kind: 'held', code: problem.kind, reason: problem.text };
+  if (problem) return { kind: 'held', code: problem.kind, reason: problem.text, sha }; // `sha`: the commit is in the build folder (Slice B strips it)
   return { kind: 'committed', sha, files };
 }
 
