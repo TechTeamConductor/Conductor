@@ -77,7 +77,7 @@ describe('ship target = the checked-out branch, with a bounded fallback', () => 
     assert.equal(refsOf(w.remote), refs);
   });
 
-  it('a fallback branch that itself diverged on the remote holds (never forced)', async () => {
+  it('a fallback branch that itself diverged on the remote is never forced; Slice C (C2, updated on purpose): the next suffix name is used', async () => {
     const w = world('main');
     const other = tmpDir('clone');
     sg(other, ['clone', '-q', w.remote, 'c']);
@@ -85,10 +85,13 @@ describe('ship target = the checked-out branch, with a bounded fallback', () => 
     sg(`${other}/c`, ['config', 'user.email', 's@example.test']);
     commitAs(`${other}/c`, 'theirs\n', 'r.txt', 'r\n');
     sg(`${other}/c`, ['push', '-q', 'origin', 'HEAD:refs/heads/conductor/KEE-7']);
-    const refs = refsOf(w.remote);
+    const theirs = tipOf(w.remote, 'conductor/KEE-7');
     const res = await ship(w.base);
-    assert.equal(res.ok, false);
-    assert.equal(refsOf(w.remote), refs);
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.prepared.target, 'conductor/KEE-7-2');
+    assert.equal(tipOf(w.remote, 'conductor/KEE-7'), theirs, 'the diverged name is untouched (never forced)');
+    assert.equal(tipOf(w.remote, 'conductor/KEE-7-2'), res.prepared.sha);
   });
 
   it('the checked-out branch switched while shipping holds: nothing is pushed, a retry pushes to the new branch', async () => {

@@ -45,12 +45,12 @@ test('A1 unit (N2): the class comes from codes only — reason wording never mak
   assert.equal(Rec.codeFor(undefined, 'no_repo'), 'no_repo');
   assert.equal(Rec.codeFor('bogus' as any, undefined), 'unclassified');
   for (const c of ['no_route', 'agent_start', 'limit_cap', 'offline_cap', 'restart_guard', 'no_repo', 'resolver_cap'] as const) assert.equal(Rec.classOf(c), 'transient');
-  // A3: every fresh-class stop has its rung (R-fresh); only Slice B (secrets) and Slice C (landing) keep a placeholder
+  // A3: every fresh-class stop has its rung (R-fresh)
   for (const c of ['run_limit', 'graph_failed', 'iteration_cap', 'crash_cap', 'resolver_crash', 'unclassified'] as const) assert.equal(Rec.classOf(c), 'fresh', c);
-  // Slice B: a secret is stripped before landing, else R-fresh; only Slice C (landing) keeps a placeholder
+  // Slice B: a secret is stripped before landing, else R-fresh. Slice C (updated on purpose): no placeholder is left; a graph task's landing is R-wait
   assert.equal(Rec.classOf('secret'), 'fresh');
-  assert.ok(Rec.PLACEHOLDER.has(Rec.classOf('landing')));
-  assert.deepEqual([...Rec.PLACEHOLDER].sort(), ['ship']);
+  assert.equal(Rec.classOf('landing'), 'transient');
+  assert.equal((Rec as Record<string, unknown>).PLACEHOLDER, undefined);
 });
 
 test('A1 unit (C10, N3): history is capped at 20 fixed sentences; attempts only grow; reasons are redacted', () => {
@@ -96,7 +96,7 @@ test('A1: in Complete auto a stop never parks — it waits on the ladder; the bo
     // C8: the view says "Self-recovering" from run.recovery; the column is not renamed
     const s = toSummary(h.run(key), h.cfg, Date.now());
     assert.equal(s.column, 'needs_human');
-    assert.deepEqual(s.recovery, { rung: 'wait', attempt: 1, nextAt: rec.nextAt, lastReason: Rec.reasonFor('no_route'), placeholder: false });
+    assert.deepEqual(s.recovery, { rung: 'wait', attempt: 1, nextAt: rec.nextAt, lastReason: Rec.reasonFor('no_route') });
     assert.match(s.activity, /^Self-recovering/);
     assert.equal(s.canRetry, true);
   } finally {
@@ -213,29 +213,24 @@ test('A1: switching Complete auto off parks a waiting card at its next tick, wit
   }
 });
 
-test('A1/A3/B: only Slice C (landing) keeps a placeholder — it is a scheduled wait, never needs_human, and never runs an agent; a secret and an unnamed stop get R-fresh', async () => {
+test('A1/A3/B/C: a graph task that could not be landed is a scheduled R-wait (its class comes from the code, never the wording), never needs_human; a secret and an unnamed stop get R-fresh', async () => {
   const clock = new TestClock(3_000_000);
   const h = await harness('complete-auto', { clock });
   try {
     const key = await stopAt(h, 'landing', 'The merge onto your checkout failed. It printed: usage limit reached, please sign in.');
     const rec = recovering(h.run(key), 'landing');
-    assert.equal(rec.placeholder, true, 'N2: limit/sign-in wording in the reason never makes it transient');
+    assert.equal(rec.class, 'transient', 'N2: the class comes from the code');
     assert.equal(rec.lastReason, Rec.reasonFor('landing'));
-    assert.match(rec.lastReason, /Slice C/);
+    assert.doesNotMatch(rec.lastReason, /Slice C|Retry/);
     // C10: the stored stop text is redacted before it is persisted
     await stages(h).toNeedsHuman(key, 'leaked ghp_abcdefghijklmnopqrstuvwxyz0123456789AB in the output', 'build', undefined, undefined, 'landing');
     assert.doesNotMatch(JSON.stringify(h.run(key).recovery), /ghp_/);
     assert.doesNotMatch(readFileSync(join(h.home, 'runs', key, 'run.json'), 'utf8'), /ghp_abcdefghijklmnopqrstuvwxyz/);
-    const spawned = agentCalls(h);
-    for (let i = 0; i < 6; i++) { clock.advance(61 * MIN); await h.engine.tick(); await h.engine.idle(); }
-    recovering(h.run(key), 'landing');
-    assert.equal(agentCalls(h), spawned, 'no agent during a Slice C placeholder');
     await stages(h).toNeedsHuman(key, 'secret-looking content', 'build', undefined, undefined, 'secret');
     assert.equal(recovering(h.run(key), 'secret').class, 'fresh', 'Slice B: a secret that reaches the ladder gets R-fresh');
     // the engine's own capped stops carry their code and get R-fresh
     await stages(h).toNeedsHuman(key, 'This card has used its limit of 2 agent runs.', 'build', undefined, 'run_limit');
     assert.equal(recovering(h.run(key), 'run_limit').class, 'fresh');
-    assert.equal(h.run(key).recovery!.placeholder, false);
     // a person's Retry still resets the ladder and retries like the stuck card it replaces (the commits Conductor landed are kept)
     const landed = h.run(key).commitSha;
     assert.ok(landed);
@@ -433,7 +428,7 @@ test('A1 (Security A1-1, mutation-checked; updated for A2 D5): a builder that ta
 });
 
 // ───────────────────────────── code review A1-1: the hourly cap is a gate, never the stop's code ─────────────────────────────
-test('A1 (code review A1-1; A3 update): a stop under the resolver\'s hourly cap keeps its own code; once the cap clears it gets its resolver look, then its own rung (a Slice C placeholder stays one and no builder runs)', async () => {
+test('A1 (code review A1-1; A3 update): a stop under the resolver\'s hourly cap keeps its own code; once the cap clears it gets its resolver look, then its own rung (a landing wait is a scheduled check: no builder runs before it)', async () => {
   const cases: [string, Rec.RecoveryCode | undefined, Rec.RecoveryCode][] = [
     ['The change could not be landed on your checkout.', 'landing', 'landing'],
     ['The verifier did not pass this change, but found nothing the builder can fix: x', undefined, 'unclassified'],
@@ -464,7 +459,7 @@ test('A1 (code review A1-1; A3 update): a stop under the resolver\'s hourly cap 
       const r = h.run(key);
       if (want === 'landing') {
         assert.equal(recovering(r, 'landing').gate, undefined);
-        assert.equal(h.calls().filter((c) => c.who === 'cursor' && c.stage === 'build').length, buildsBefore, 'no builder for a Slice C placeholder');
+        assert.equal(h.calls().filter((c) => c.who === 'cursor' && c.stage === 'build').length, buildsBefore, 'no builder before the wait\'s own check');
       } else {
         assert.ok(r.history.some((l) => /^R-fresh: planning again/.test(l.text)), 'an unnamed stop gets R-fresh after the resolver declined');
       }
@@ -475,19 +470,20 @@ test('A1 (code review A1-1; A3 update): a stop under the resolver\'s hourly cap 
 });
 
 // ───────────────────────────── code review A1-2: placeholder wording and the attention count ─────────────────────────────
-test('A1 (code review A1-2): a placeholder wait says a person\'s Retry is needed for now; self-recovering cards are left out of the "needs you" count and highlight', async () => {
+test('A1 (code review A1-2; Slice C update): every ladder wait is self-recovering (no placeholder wording is left); self-recovering cards are left out of the "needs you" count and highlight', async () => {
   const h = await harness('complete-auto');
   try {
     const key = await stopAt(h, 'landing', 'stopped');
     const s = toSummary(h.run(key), h.cfg, Date.now());
-    assert.equal(s.recovery!.placeholder, true);
-    assert.match(s.activity, /a person's Retry is needed for now/);
+    assert.equal((s.recovery as Record<string, unknown>).placeholder, undefined);
+    assert.match(s.activity, /^Self-recovering/);
+    assert.doesNotMatch(s.activity, /Retry is needed/);
   } finally {
     await h.cleanup();
   }
   const ui = readFileSync(join(ROOT, 'ui/app.js'), 'utf8');
-  assert.match(ui, /case 'paused': if \(r\.recovery && r\.recovery\.placeholder\) return `[^`]*a person\\u2019s Retry is needed/);
-  assert.match(ui, /const selfRecovering = \(r\) => !!\(r && r\.recovery && !r\.recovery\.placeholder\);/);
+  assert.doesNotMatch(ui, /recovery\.placeholder|RECOVERY_PLACEHOLDER/);
+  assert.match(ui, /const selfRecovering = \(r\) => !!\(r && r\.recovery\);/);
   assert.match(ui, /r\.column === 'needs_human' && !selfRecovering\(r\)/, 'needYouCount');
   assert.match(ui, /'is-attn', !!c\.attn && total - list\.filter\(selfRecovering\)\.length > 0/);
   assert.match(ui, /n\('needs_human'\) - recov/, 'the "in Stuck resolver" summary count');

@@ -568,7 +568,13 @@ async function incomingPaths(root: string, sha: string): Promise<Set<string> | n
  * A conflict aborts the merge and leaves the other commits in place.
  * Fast-forwards when it can, so a single build stays that commit.
  */
-export async function mergeOntoCurrent(repoRoot: string, sha: string): Promise<{ ok: true; sha: string } | { ok: false; detail: string }> {
+/**
+ * `opts.own` (Security C-2): this build's own vetted commits. When given, the branch is fast-forwarded ONLY when every commit between it and
+ * `sha` is one of them; otherwise only these commits (oldest first) are rebuilt on top of the branch with plumbing (merge-tree + commit-tree,
+ * all or nothing) and the branch is fast-forwarded to that copy. A commit that is not this build's (one the person reset or amended away)
+ * is never put back. Without `opts` the behaviour is unchanged.
+ */
+export async function mergeOntoCurrent(repoRoot: string, sha: string, opts?: { own?: readonly string[] }): Promise<{ ok: true; sha: string } | { ok: false; detail: string }> {
   assertRev(sha, 'commit');
   const root = await realpath(repoRoot);
   return withRepoLock(root, async () => {
@@ -591,6 +597,37 @@ export async function mergeOntoCurrent(repoRoot: string, sha: string): Promise<{
     const em = await git(root, ['config', '--get', 'user.email']);
     if (nm.code !== 0 || !nm.stdout.trim()) cfg.push('-c', 'user.name=Conductor', '-c', 'user.email=conductor@localhost');
     else if (em.code !== 0 || !em.stdout.trim()) cfg.push('-c', 'user.email=conductor@localhost');
+    if (opts?.own) {
+      const own = new Set(opts.own);
+      const between = (await gitOk(root, ['rev-list', '--reverse', '--topo-order', '--max-count=501', sha, '--not', 'HEAD'])).split('\n').map((x) => x.trim()).filter(Boolean);
+      const isFf = (await git(root, ['merge-base', '--is-ancestor', 'HEAD', sha])).code === 0;
+      if (between.length > 500) return { ok: false, detail: `too many commits lie between ${name} and this build, so it was not merged` };
+      if (isFf && between.every((x) => own.has(x))) {
+        const ff = await git(root, [...cfg, 'merge', '--ff-only', sha]);
+        if (ff.code === 0) return { ok: true, sha: (await gitOk(root, ['rev-parse', 'HEAD'])).trim() };
+        return { ok: false, detail: `this build could not be fast-forwarded onto ${name}; the other files on that branch were left as they are` };
+      }
+      const picks = between.filter((x) => own.has(x));
+      if (!picks.includes(sha)) return { ok: false, detail: `the commits between ${name} and this build are not all this build's own, so it was not merged onto ${name}` };
+      const head = (await gitOk(root, ['rev-parse', 'HEAD'])).trim();
+      let tip = head;
+      for (const c of picks) {
+        const parent = (await gitOk(root, ['rev-parse', `${c}^`])).trim();
+        const mt = await git(root, ['merge-tree', '--write-tree', `--merge-base=${parent}`, tip, c]);
+        const tree = mt.stdout.split('\n')[0]!.trim();
+        if (mt.code !== 0 || !/^[0-9a-f]{40}$/.test(tree)) return { ok: false, detail: `merging this build onto ${name} conflicted; the other files on that branch were left as they are` };
+        if (tree === (await gitOk(root, ['rev-parse', `${tip}^{tree}`])).trim()) continue; // already on the branch
+        const f = (await gitOk(root, ['log', '-1', '--format=%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%B', c])).split('\0');
+        const env = { GIT_AUTHOR_NAME: f[0]!, GIT_AUTHOR_EMAIL: f[1]!, GIT_AUTHOR_DATE: f[2]!, GIT_COMMITTER_NAME: f[3]!, GIT_COMMITTER_EMAIL: f[4]!, GIT_COMMITTER_DATE: f[5]! };
+        const made = await git(root, ['-c', 'commit.gpgsign=false', 'commit-tree', tree, '-p', tip, '-F', '-'], { env, input: f.slice(6).join('\0').replace(/\n$/, '') + '\n' });
+        if (made.code !== 0 || !/^[0-9a-f]{40}$/.test(made.stdout.trim())) return { ok: false, detail: `this build could not be put on ${name}; the other files on that branch were left as they are` };
+        tip = made.stdout.trim();
+      }
+      if (tip === head) return { ok: true, sha }; // the changes are already on the branch; the build's own commit, not HEAD
+      const ff = await git(root, [...cfg, 'merge', '--ff-only', tip]);
+      if (ff.code !== 0) return { ok: false, detail: `this build could not be put on ${name}; the other files on that branch were left as they are` };
+      return { ok: true, sha: (await gitOk(root, ['rev-parse', 'HEAD'])).trim() };
+    }
     const ff = await git(root, [...cfg, 'merge', '--ff-only', sha]);
     if (ff.code === 0) return { ok: true, sha: (await gitOk(root, ['rev-parse', 'HEAD'])).trim() };
     // A sibling build already moved the branch. Replay this commit on top so the branch stays a straight line.

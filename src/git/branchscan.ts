@@ -15,9 +15,11 @@ export interface ScanEnvEntry {
   value: string;
   multiline?: boolean;
 }
-export type ScanFailure = { ok: false; reason: string; commits: string[]; files: string[] };
+export type ScanFailure = { ok: false; reason: string; commits: string[]; files: string[]; unscannable?: string[] };
 
 class ScanError extends Error {}
+/** The output of one git call was past the scan's limit (Slice C, Reviewer R5: a commit's patch is then scanned file by file). */
+class ScanLimit extends ScanError {}
 
 interface Finding {
   commit: string;
@@ -30,7 +32,7 @@ interface Finding {
 async function g(cwd: string, args: string[], maxBytes: number, input?: string): Promise<string> {
   const r = await git(cwd, args, { maxBytes, timeoutMs: GIT_TIMEOUT, ...(input !== undefined ? { input } : {}) });
   if (r.code !== 0 || r.timedOut || r.aborted) throw new ScanError(`git ${args[0]} failed${r.timedOut ? ' (timed out)' : ''}`);
-  if (r.stdoutTruncated) throw new ScanError(`git ${args[0]} output exceeded the scan limit`);
+  if (r.stdoutTruncated) throw new ScanLimit(`git ${args[0]} output exceeded the scan limit`);
   return r.stdout;
 }
 
@@ -113,14 +115,44 @@ async function scanCommit(repo: string, sha: string, values: readonly string[], 
     });
   }
   // 3. content: added lines joined per file (a multi-line PEM in a .md is one string)
-  const patch = await g(repo, ['diff-tree', '-p', '--root', '--no-commit-id', '--text', '-U0', '--no-renames', '--no-color', '--no-ext-diff', '-r', sha], maxBytes);
-  for (const [file, lines] of addedLinesByFile(patch)) {
-    const joined = lines.join('\n');
-    const h = textHit(joined, values);
-    if (h) add(file, WHAT[h]);
-    if (found.length >= MAX_FINDINGS) return;
+  const patchArgs = ['diff-tree', '-p', '--root', '--no-commit-id', '--text', '-U0', '--no-renames', '--no-color', '--no-ext-diff', '-r', sha];
+  const scanPatch = (patch: string): boolean => {
+    for (const [file, lines] of addedLinesByFile(patch)) {
+      const joined = lines.join('\n');
+      const h = textHit(joined, values);
+      if (h) add(file, WHAT[h]);
+      if (found.length >= MAX_FINDINGS) return true;
+    }
+    return false;
+  };
+  let whole: string | null = null;
+  try {
+    whole = await g(repo, patchArgs, maxBytes);
+  } catch (e) {
+    if (!(e instanceof ScanLimit)) throw e;
+  }
+  if (whole !== null) {
+    scanPatch(whole);
+    return;
+  }
+  // Slice C (Reviewer R5): the commit's patch is past the limit. Scan it file by file; a file whose change ALONE is past the limit is a
+  // finding that names it (`change too large to scan`), so the last step can leave exactly that file out of the push.
+  for (const b of blobs) {
+    let one: string;
+    try {
+      one = await g(repo, ['--literal-pathspecs', ...patchArgs, '--', b.path], maxBytes);
+    } catch (e) {
+      if (!(e instanceof ScanLimit)) throw e;
+      add(b.path, TOO_LARGE_TO_SCAN);
+      if (found.length >= MAX_FINDINGS) return;
+      continue;
+    }
+    if (scanPatch(one)) return;
   }
 }
+
+/** Slice C (Reviewer R5): the finding for a file whose change alone is past the scan's output limit. */
+export const TOO_LARGE_TO_SCAN = 'change too large to scan';
 
 async function scanRange(repo: string, tip: string, excludeTips: readonly string[], entries: readonly ScanEnvEntry[], maxCommitBytes: number): Promise<{ commits: number; findings: Finding[] }> {
   for (const r of [tip, ...excludeTips]) if (!safeRev(r)) throw new ScanError('unresolvable range');
@@ -156,7 +188,8 @@ export async function scanPushRange(opts: { repoRoot: string; tip: string; exclu
     const commits = [...new Set(findings.map((f) => f.commit))];
     const files = [...new Set(findings.map((f) => f.file))].slice(0, 20);
     const reason = findings.slice(0, 6).map((f) => `${f.commit}: ${f.file} (${f.what})`).join('; ');
-    return { ok: false, reason: `secret scan blocked the push: ${reason}`, commits, files };
+    const unscannable = [...new Set(findings.filter((f) => f.what === TOO_LARGE_TO_SCAN).map((f) => f.file))];
+    return { ok: false, reason: `secret scan blocked the push: ${reason}`, commits, files, ...(unscannable.length ? { unscannable } : {}) };
   } catch (e) {
     const why = e instanceof ScanError ? e.message : 'unexpected error';
     return { ok: false, reason: `secret scan could not complete (${why}); nothing is treated as safe`, commits: [], files: [] };

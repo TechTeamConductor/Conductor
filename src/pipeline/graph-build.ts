@@ -73,7 +73,9 @@ export interface GraphHost {
   /** `exemptPaths` for this run, with the notes-folder exemption asked when the scope check runs. */
   exemption(key: string, plan: Plan): Exemption;
   /** `mergeOntoCurrent` that also records the commits it lands (Ship's Conductor-recorded set). */
-  land(key: string, repoPath: string, sha: string): Promise<Awaited<ReturnType<typeof W.mergeOntoCurrent>>>;
+  land(key: string, repoPath: string, sha: string, base: string): Promise<Awaited<ReturnType<typeof W.mergeOntoCurrent>>>;
+  /** C-2: give the builder's own commits in this run's folder (`base..head`) the run's key and marker before landing. */
+  markOwn(key: string, cwd: string, base: string, head: string): Promise<string>;
   /**
    * A read-only agent call for an analysis item (validated; never moves the run itself — a call that cannot continue returns the hold it
    * wants, so that concurrent calls make ONE transition).
@@ -610,7 +612,8 @@ export class GraphBuilder {
         if (headNow && headNow !== startHead && !(await h.hasUncommitted(wt))) {
           const files = (await gitOk(wt, ['diff', '--name-only', '-z', startHead, headNow])).split('\0').filter(Boolean);
           h.note(key, 'build', `The builder committed ${id} by itself — keeping it after the usual checks.`);
-          return void (await this.finishItem(key, id, headNow, files, plan, 'self', startHead, wt));
+          const marked = await h.markOwn(key, wt, startHead, headNow);
+          return void (await this.finishItem(key, id, marked, files, plan, 'self', startHead, wt));
         }
         if (effectiveHeal(h.c.cfg(), 'empty_attempt', this.item(key, id).emptyRetries) && this.item(key, id).loop < this.item(key, id).loopBudget) {
           this.setItem(key, id, (x) => void (x.emptyRetries = (x.emptyRetries ?? 0) + 1));
@@ -619,7 +622,7 @@ export class GraphBuilder {
         return this.failItem(key, id, 'The builder finished without changing any files. The task may need to be clarified.', wt);
       }
       case 'committed':
-        return void (await this.finishItem(key, id, out.sha, out.files, plan, 'built', undefined, wt));
+        return void (await this.finishItem(key, id, out.sha, out.files, plan, 'built', startHead, wt)); // the base for the landing (C-2)
     }
     } finally {
       this.landRelease.get(key)?.get(id)?.();
@@ -679,7 +682,7 @@ export class GraphBuilder {
       const lower = [...peers.keys()].filter((i) => (Number(i.replace(/\D/g, '')) || 0) < n);
       await Promise.all(lower.map((i) => peers.get(i)!));
     }
-    const landed = await h.land(key, repo.path, sha);
+    const landed = await h.land(key, repo.path, sha, scopeSince ?? ''); // C-2: only this item's own commits from its folder's base
     if (!landed.ok) {
       let kept = '';
       try {
@@ -694,7 +697,7 @@ export class GraphBuilder {
         x.nonce = undefined;
         x.note = truncate(landed.detail, 600);
       });
-      await h.toNeedsHuman(key, `${landed.detail}.${kept}`, 'build', undefined, undefined, 'landing'); // S13: Slice C
+      await h.toNeedsHuman(key, `${landed.detail}.${kept}`, 'build', undefined, undefined, 'landing'); // S13 in a graph: R-wait in Complete auto, then this task is built again on the current tip
       return 'stop';
     }
     sha = landed.sha;

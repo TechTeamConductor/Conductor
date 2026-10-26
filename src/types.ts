@@ -355,7 +355,17 @@ export interface Run {
    * Why Ship is holding this card (it stays Ready). `kind` is set by code at each hold site (data only): `scan_findings` = the push scan
    * ran and named files; anything else (or absent, on older records) is `other`. Only `scan_findings` may reach the Stuck resolver.
    */
-  shipHold?: { reason: string; at: number; kind?: 'scan_findings' | 'other' };
+  shipHold?: { reason: string; at: number; kind?: 'scan_findings' | 'other'; /** Slice C: holds in a row (the backoff step) */ attempts?: number; /** Slice C: the next automatic try (2, 5, 15, then every 60 min) */ nextAt?: number };
+  /** Slice C (C2): the conductor/ name Ship chose for this card, saved before the push and reused on every retry. */
+  shipTarget?: string;
+  /**
+   * Slice C (S13; Reviewer B4, Security N14 and R2): the change could not be landed on the person's checkout. It is pinned by `ref`
+   * (refs/conductor-v2/<KEY>/unlanded, created only if missing, never pushed), its build folder is kept and verify runs there. Ship pushes it
+   * only to a conductor/ name; the ref and the folder are removed once it is landed or pushed. Dependants wait until then.
+   */
+  unlanded?: { sha: string; shas: string[]; folder: string; ref: string; at: number; nextAt?: number; tries?: number };
+  /** Slice C (Reviewer R6): this card was pushed only to this conductor/ name without being landed; dependants build without its change. */
+  unlandedPushedTo?: string;
   /** A person pressed "Unblock dependants" on a Ship-held card (epoch ms): dependants fall back to Done-gating for this card. */
   shipUnblockedAt?: number;
   /** Complete-auto Ship-time fixture rewrites already used (one): the builder is asked once to replace credential-shaped test text. */
@@ -720,7 +730,7 @@ export interface ApiRunSummary {
   /** M8-4 (N3c): while `awaiting_approval`, the plan has risk-rule hits that need the per-card confirmation; `false` otherwise. */
   risky: boolean;
   /** Recovery ladder (Complete auto): present while the card waits on it ("Self-recovering"). Fixed sentences and counters only. */
-  recovery?: { rung: 'wait' | 'switch' | 'fresh'; attempt: number; nextAt: number; lastReason: string; placeholder: boolean } | null;
+  recovery?: { rung: 'wait' | 'switch' | 'fresh'; attempt: number; nextAt: number; lastReason: string } | null;
 }
 export interface ApiSession extends SessionRec {
   resumeCommand: string; // e.g. `cd '/path' && claude --resume <id>`

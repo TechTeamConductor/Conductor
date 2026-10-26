@@ -410,8 +410,8 @@ function renderLive() {
   updateTitle();
   tick();
 }
-/* A card that recovers by itself (a non-placeholder Recovery-ladder wait) does not need you: it is left out of the attention count and highlight. */
-const selfRecovering = (r) => !!(r && r.recovery && !r.recovery.placeholder);
+/* A card that recovers by itself (a Recovery-ladder wait) does not need you: it is left out of the attention count and highlight. */
+const selfRecovering = (r) => !!(r && r.recovery);
 const needYouCount = () => (S.state ? S.state.runs.filter((r) => (r.column === 'needs_human' && !selfRecovering(r)) || r.column === 'plan_ready').length : 0);
 function updateTitle() {
   const n = needYouCount();
@@ -2601,7 +2601,7 @@ function updateCard(el, r) {
 
   const consentHold = r.column === 'ready' && !!(S.state.settings && S.state.settings.pushConsentNeeded) && currentRunMode() === 'complete-auto';
   const reason = (r.column === 'needs_human' && r.needsHuman ? r.needsHuman.reason : '') || recoveryLine(r) || (consentHold ? PUSH_CONSENT_CARD : '') || M.shipHoldText(r);
-  const cardBadge = r.recovery ? (r.recovery.placeholder ? 'Waiting — Retry needed for now' : 'Self-recovering') : r.status === 'parked' ? 'Parked by you — move it to To do' : r.status === 'awaiting_approval' ? 'Needs your approval' : '';
+  const cardBadge = r.recovery ? 'Self-recovering' : r.status === 'parked' ? 'Parked by you — move it to To do' : r.status === 'awaiting_approval' ? 'Needs your approval' : '';
   setText(p.badgeT, cardBadge); toggleHidden(p.badge, !cardBadge);
   setText(p.reason, reason); toggleHidden(p.reason, !reason);
 
@@ -2842,12 +2842,9 @@ function renderDetailPanels() {
 
 /* Recovery ladder (Complete auto): derived from the run's `recovery` (fixed sentences and counters only). */
 const RECOVERY_RUNG = { wait: 'Waiting' };
-/* A placeholder wait (no automatic step for this kind of stop yet) never continues by itself: say so. */
-const RECOVERY_PLACEHOLDER = 'No agent runs while it waits. For now a person\u2019s Retry is needed to start it again.';
 function recoveryLine(r) {
   const rec = r && r.recovery;
   if (!rec) return '';
-  if (rec.placeholder) return `${RECOVERY_RUNG[rec.rung] || rec.rung} · attempt ${rec.attempt} · ${rec.lastReason} ${RECOVERY_PLACEHOLDER}`;
   return `${RECOVERY_RUNG[rec.rung] || rec.rung} · attempt ${rec.attempt} · next try ${fmtWhen(rec.nextAt)} · ${rec.lastReason}`;
 }
 
@@ -2874,8 +2871,7 @@ function nextAction(r) {
     case 'awaiting_approval': return 'Plan review: read the plan, then approve it so Cursor can start building.';
     case 'needs_human': return r.needsHuman ? `Sort out the blocker below, then press ${retryLabel(r)}.` : 'Check the run, then press Retry.';
     case 'ready': return `Done${r.unverified ? '. Look closely: this run is unverified' : ''}. Press Push to commit only this ticket’s files as you and push the branch already checked out. The branch is not switched or merged.`;
-    case 'paused': if (r.recovery && r.recovery.placeholder) return `Waiting without running agents: there is no automatic step for this kind of stop yet. For now a person\u2019s Retry is needed: press ${retryLabel(r)} to start it again.`;
-      if (r.recovery) return `Self-recovering: Conductor checks again at ${fmtWhen(r.recovery.nextAt)} and continues by itself. Nothing for you to do. Check now runs that check at once; Retry starts the card again.`;
+    case 'paused': if (r.recovery) return `Self-recovering: Conductor checks again at ${fmtWhen(r.recovery.nextAt)} and continues by itself. Nothing for you to do. Check now runs that check at once; Retry starts the card again.`;
       return r.pausedUntil ? `On hold by a usage limit. It resumes automatically at ${fmtWhen(r.pausedUntil)}, or press Resume now to try immediately.` : 'On hold by a usage limit. It resumes automatically.';
     case 'parked': return 'Parked in Backlog: nothing runs. Press Move to To do to restart it (it re-plans and keeps the work so far).';
     case 'queued': return 'Waiting for a free worker slot. Nothing for you to do.';
@@ -2916,10 +2912,8 @@ function renderOverview(d) {
   }
   if (d.recovery) {
     root.appendChild(h('div', { class: 'callout c-limit' }, icon('clock'), h('div', { class: 'callout-body' },
-      h('b', null, d.recovery.placeholder ? 'Waiting (Retry needed for now)' : 'Self-recovering'), h('div', { class: 'pre' }, d.recovery.placeholder ? d.recovery.lastReason + ' ' + RECOVERY_PLACEHOLDER : d.recovery.lastReason),
-      d.recovery.placeholder
-        ? h('p', { class: 'muted' }, `${RECOVERY_RUNG[d.recovery.rung] || d.recovery.rung} · attempt ${d.recovery.attempt}`)
-        : h('p', { class: 'muted' }, `${RECOVERY_RUNG[d.recovery.rung] || d.recovery.rung} · attempt ${d.recovery.attempt} · next try ${fmtWhen(d.recovery.nextAt)} (in `, h('span', { class: 'num', data: { t1: d.recovery.nextAt } }, ''), ')'))));
+      h('b', null, 'Self-recovering'), h('div', { class: 'pre' }, d.recovery.lastReason),
+      h('p', { class: 'muted' }, `${RECOVERY_RUNG[d.recovery.rung] || d.recovery.rung} · attempt ${d.recovery.attempt} · next try ${fmtWhen(d.recovery.nextAt)} (in `, h('span', { class: 'num', data: { t1: d.recovery.nextAt } }, ''), ')'))));
   } else if (d.status === 'paused' && d.pausedUntil) {
     root.appendChild(h('div', { class: 'callout c-limit' }, icon('clock'), h('div', { class: 'callout-body' },
       h('b', null, 'Paused by a usage limit'), h('div', { class: 'pre' }, 'Resumes automatically at ' + fmtWhen(d.pausedUntil) + ' (in '),

@@ -16,7 +16,7 @@ import { logger } from '../log.ts';
 import { notify as defaultNotify } from '../notify.ts';
 import * as W from '../git/worktree.ts';
 import { spawnSync } from 'node:child_process';
-import { ship } from '../git/ship.ts';
+import { FALLBACK_IDENTITY, checkPerson, ship, validDeveloperIdentity } from '../git/ship.ts';
 import type { EnvEntry, FixtureEdits, HoldKind } from '../git/ship.ts';
 import { RESOLVER_MAX_PER_HOUR, SHIP_SCAN_CAUSE } from './resolver-limits.ts';
 import { git } from '../git/exec.ts';
@@ -557,12 +557,11 @@ export class Engine {
     const now = this.clock.now();
     if (rec.gate === 'resolver_cap') {
       // the gate runs first: while the resolver's hourly cap is reached nothing else is checked. Cleared ⇒ the stop gets its resolver look
-      // (in a job, like any stop); declined ⇒ the stop's own rung, with its own code (a Slice B/C placeholder stays one)
+      // (in a job, like any stop); declined ⇒ the stop's own rung, with its own code
       return this.stages.resolverHourly(now) >= RESOLVER_MAX_PER_HOUR ? { kind: 'wait' } : { kind: 'resolve' };
     }
     const wait = { kind: 'wait' as const };
     if (rec.code === 'tamper') return (await this.stages.tamperCleared(r.key)) ? { kind: 'resume' } : wait; // D5 wait (cheap checks only)
-    if (rec.placeholder) return wait; // SLICE C PLACEHOLDER: a failed landing waits here, no agent
     if (rec.class === 'fresh' || rec.class === 'switch') {
       // R-fresh: the per-card cooldown is over (nextAt); the global cap of fresh starts per hour across all cards makes it wait, never stop
       const recent = Rec.freshInLastHour(this.d.store.list(), now);
@@ -573,6 +572,7 @@ export class Engine {
       case 'checkout':
       case 'install_failed':
       case 'setup':
+      case 'landing': // a graph task that could not be landed: built again on the current tip (the backoff bounds it)
         return { kind: 'resume' }; // the stage tries again (its own first step is the check); the backoff bounds it
       case 'restart_guard':
         return (r.restartTimes ?? []).filter((t) => now - t < 3_600_000).length < 5 ? { kind: 'restart' } : wait;
@@ -697,8 +697,26 @@ export class Engine {
     }
     for (const k of this.d.store.tombstoned()) ignored.push({ key: k, reason: 'This run\'s record was unreadable and has been set aside; the card will not be started again by itself. Check the data folder.' });
     this.ignored = ignored;
+    await this.retryUnlanded();
     this.kickShip();
     this.changed();
+  }
+
+  /**
+   * S13: a change that could not be landed, in a repository Ship does not push (no push consent, or set to never push), is tried again
+   * by itself (no agent; never while an agent or Ship works in that repository). Where Ship pushes, the push to conductor/ settles it.
+   */
+  private async retryUnlanded(): Promise<void> {
+    if (this.globalPaused) return;
+    const busy = this.busyRepos();
+    const now = this.clock.now();
+    for (const r of this.d.store.list()) {
+      if (r.status !== 'ready' || !r.unlanded || r.pushedAt || this.jobs.has(r.key) || busy.has(r.repo) || this.shipping.has(r.repo)) continue;
+      if (now < (r.unlanded.nextAt ?? 0)) continue;
+      const repo = this.d.getConfig().repos.find((x) => x.name === r.repo);
+      if (!repo || (this.shipEffective() && pushRemoteOf(repo) !== null)) continue;
+      await this.stages.retryLanding(r.key).catch((e) => log.warn(`${r.key}: landing retry failed: ${errMsg(e)}`));
+    }
   }
 
   /** One read-only model call for an opt-in module summary, in an EMPTY scratch directory (the facts are in the prompt). Null on any failure. */
@@ -794,6 +812,7 @@ export class Engine {
     log.info(`${item.key}: claimed (${repo?.name ?? 'no repo yet'})`);
     await this.stages.applyStage(item.key, 'planning');
     await this.effects.comment(item.key, 'claimed', `🤖 **Conductor picked this up.** Plan (Claude) → build (Cursor) → independent verification (Claude).`);
+    await this.dependencyNotes(item);
     if (!repo) {
       await this.stages.toNeedsHuman(
         item.key,
@@ -805,6 +824,27 @@ export class Engine {
     }
     this.changed();
     this.tickSoon();
+  }
+
+  /**
+   * Slice C (Reviewer R6, A3-3; Security N9): the dependant's card says what it builds without. A dependency pushed only to a conductor/
+   * name (not landed) is not on the checkout; a canceled or deleted one's commits are never pushed (Ship pushes only this card's own).
+   */
+  private async dependencyNotes(item: WorkItem): Promise<void> {
+    const lines: string[] = [];
+    for (const id of item.dependsOn ?? []) {
+      const dep = this.board.item(id);
+      const run = dep ? this.d.store.get(dep.key) : undefined;
+      if (!dep || dep.lane === 'canceled' || run?.status === 'aborted') lines.push(`${dep?.key ?? 'A dependency'} was canceled or deleted. This card builds on your checkout as it is, and that card’s commits are never pushed: Ship pushes only this card’s own commits.`);
+      else if (run?.unlandedPushedTo) lines.push(`${dep.key} was not landed on your checkout; it was pushed only to ${run.unlandedPushedTo}. This card builds without that change.`);
+    }
+    if (!lines.length) return;
+    const text = lines.slice(0, 6).join(' ');
+    this.d.store.update(item.key, (r) => {
+      r.history.push({ ts: this.clock.now(), text: truncate(text, 600) });
+      Effects.enqueue(r, 'dependency-note', { kind: 'comment', payload: { body: `🤖 **About the cards this one depends on** — ${text}` } }, this.secretsFor(r));
+    });
+    await this.effects.flush(item.key).catch(() => undefined);
   }
 
   /** The project's repository, or the only registered one. Registered repos only. */
@@ -1546,6 +1586,7 @@ export class Engine {
   private async snapshotIdentity(key: string, force = false): Promise<void> {
     const run = this.d.store.get(key);
     if (!run || run.shipIdentity || (!force && run.agentRuns > 0)) return;
+    if (this.busyRepos().has(run.repo)) return; // N12: never read while an agent runs in this repository
     const repo = this.d.getConfig().repos.find((r) => r.name === run.repo);
     if (!repo) return;
     try {
@@ -1562,10 +1603,12 @@ export class Engine {
    * run in the dependant's repository that has commits to ship, and nobody (Ship hold, a person) has released it. Anything else is today's rule (Done).
    */
   private dependencyShipped(dep: WorkItem, dependant: WorkItem): boolean {
-    if (!this.shipEffective()) return true;
     if (dep.parentId) return true;
     const run = this.d.store.get(dep.key);
     if (!run) return true;
+    // S13 (Reviewer B4.5): a change that could not be landed holds its dependants until it lands or is pushed (whatever the push mode)
+    if (run.unlanded && !run.pushedAt && run.status === 'ready') return false;
+    if (!this.shipEffective()) return true;
     const want = this.resolveRepo(this.board.project(dependant.projectId));
     if (!want || run.repo !== want.name) return true;
     if (run.status !== 'ready' || run.answered || !run.commitSha) return true; // marked done by a person, an answer, nothing to ship
@@ -1639,7 +1682,7 @@ export class Engine {
     if (!this.shipEffective()) return [];
     const now = this.clock.now();
     const pushing = new Set(this.d.getConfig().repos.filter((r) => pushRemoteOf(r) !== null).map((r) => r.name)); // a repository set to never push is never tried
-    return this.d.store.list().filter((r) => pushing.has(r.repo) && !this.shipBlocked(r.repo) && r.status === 'ready' && !r.pushedAt && !r.answered && !!r.commitSha && (!r.shipHold || now - r.shipHold.at >= SHIP_RETRY_MS));
+    return this.d.store.list().filter((r) => pushing.has(r.repo) && !this.shipBlocked(r.repo) && r.status === 'ready' && !r.pushedAt && !r.answered && !!r.commitSha && (!r.shipHold || now >= (r.shipHold.nextAt ?? r.shipHold.at + SHIP_RETRY_MS)));
   }
 
   /** Repositories where a card waits for Ship right now (the job-start gate in `schedule`). */
@@ -1665,9 +1708,12 @@ export class Engine {
     const secrets = this.secretsFor(run);
     const reason = truncate(redact(reasonRaw, secrets), 600);
     this.d.store.update(key, (r) => {
-      r.shipHold = { reason, at: this.clock.now(), kind: kind === 'scan_findings' ? 'scan_findings' : 'other' };
+      // Slice C (B3): the card stays Ready and Ship tries again by itself; the backoff (2, 5, 15, then every 60 min) lives in the hold
+      const attempts = (r.shipHold?.attempts ?? 0) + 1;
+      const now = this.clock.now();
+      r.shipHold = { reason, at: now, kind: kind === 'scan_findings' ? 'scan_findings' : 'other', attempts, nextAt: now + Rec.BACKOFF_MIN[Math.min(Rec.BACKOFF_MIN.length - 1, attempts - 1)]! * 60_000 };
       r.history.push({ ts: this.clock.now(), text: `Not pushed yet: ${truncate(reason, 200)}` });
-      Effects.enqueue(r, `ship-hold:${sha1(reason)}`, { kind: 'comment', payload: { body: `🤖 **Not pushed yet** — ${reason}\n\nThe card stays done and nothing was pushed. Conductor tries again in a few minutes; **Retry** tries now.` } }, secrets);
+      Effects.enqueue(r, `ship-hold:${sha1(reason)}`, { kind: 'comment', payload: { body: `🤖 **Not pushed yet** — ${reason}\n\nThe card stays done and nothing was pushed. Conductor tries again by itself (after 2, 5 and 15 minutes, then every hour); **Retry** tries now.` } }, secrets);
     });
     this.emit(key, { agent: 'conductor', stage: 'engine', kind: 'note', text: `Ship is holding the push: ${reason}` });
     await this.effects.flush(key).catch(() => undefined);
@@ -1722,13 +1768,27 @@ export class Engine {
     if (this.shipBlocked(repo.name)) return manual ? 'Nothing is pushed: this repository is quarantined (after a tool tampered with it, its git settings or hooks do not match their earlier state yet), or the tool-ban file cannot be read.' : null;
     const remote = pushRemoteOf(repo);
     if (!remote) return manual ? hold('This repository is set to never push (no push remote).') : null; // per-repo kill switch
+    // A builder shares .git/config and .git/hooks with the push (they are only reverted after the agent ends). Never push while one runs; Ship runs again later.
+    if (this.busyRepos().has(run.repo)) return manual ? 'An agent is working in this repository right now. Try again when it has finished.' : null;
     if (manual && !run.shipIdentity) {
       await this.snapshotIdentity(key, true); // a person's own click: read the identity now if none was recorded
       run = this.d.store.get(key) ?? run;
     }
-    if (!run.shipIdentity) return hold('No git name and email were recorded before the build started. Set git user.name and user.email to your own name, then press Retry on this card.');
-    // A builder shares .git/config and .git/hooks with the push (they are only reverted after the agent ends). Never push while one runs; Ship runs again later.
-    if (this.busyRepos().has(run.repo)) return manual ? 'An agent is working in this repository right now. Try again when it has finished.' : null;
+    // D4 (Slice C; Reviewer C1/C3, Security N12/R1): the signer is the snapshot taken before any agent ran. When it is missing or unusable,
+    // automatic Ship signs with the person's own developerIdentity when one is set, else with the fixed fallback identity. Never a live
+    // re-read after agents ran, never while an agent runs here (checked just above), never written to git config.
+    const dev = cfg.developerIdentity ?? null;
+    let identity: { name: string; email: string } | null = run.shipIdentity ?? null;
+    let fallbackIdentity = false;
+    if (!identity || !checkPerson(identity.name, identity.email, dev).ok) {
+      if (manual) {
+        if (!identity) return hold('No git name and email were recorded before the build started. Set git user.name and user.email to your own name, then press Retry on this card.');
+      } else if (validDeveloperIdentity(dev)) identity = { name: dev.name.trim(), email: dev.email.trim() };
+      else {
+        identity = { ...FALLBACK_IDENTITY };
+        fallbackIdentity = true;
+      }
+    }
     const metaBefore = await snapshotGitMeta(repo.path).catch(() => null);
     if (!metaBefore) return hold('Could not read the repository’s git settings, so nothing is pushed.');
 
@@ -1736,15 +1796,24 @@ export class Engine {
     // count: their commits can sit below this one, and then Ship says whose they are instead of pushing them.
     const recorded: string[] = [];
     const owners: Record<string, string> = {};
+    // Slice C (C4, N9, N13): this card's own commits (never one another run records as its own build), and the cards that will never finish
+    const mine = new Set<string>();
+    const theirs = new Set<string>();
+    const deadOwners: string[] = [];
+    const isSha = (x: unknown): x is string => typeof x === 'string' && /^[0-9a-f]{40}$/.test(x);
     for (const r of this.d.store.list()) {
       if (r.repo !== run.repo) continue;
-      const shas = [r.commitSha, r.shipSha, ...(r.graph?.items ?? []).map((i) => i.commitSha), ...(r.landedShas ?? [])].filter((x): x is string => typeof x === 'string' && /^[0-9a-f]{40}$/.test(x));
+      const shas = [r.commitSha, r.shipSha, ...(r.graph?.items ?? []).map((i) => i.commitSha), ...(r.landedShas ?? []), ...(r.unlanded?.shas ?? [])].filter(isSha);
       const handedOver = r.key === key || r.status === 'ready' || r.status === 'finished';
       for (const sha of shas) {
         owners[sha] ??= r.key;
         if (handedOver) recorded.push(sha);
+        if (r.key === key) mine.add(sha);
       }
+      if (r.key !== key) for (const x of [r.commitSha, r.pushedSha, ...(r.graph?.items ?? []).map((i) => i.commitSha), ...(r.unlanded?.shas ?? [])]) if (isSha(x)) theirs.add(x);
+      if (r.key !== key && r.status === 'aborted') deadOwners.push(r.key);
     }
+    const own = [...mine].filter((x) => !theirs.has(x));
 
     // a credential-shaped fixture is rewritten once: first by the builder (a normal build step), then folded into the commit that introduced it
     let builderRewrite: string[] | null = null;
@@ -1780,7 +1849,7 @@ export class Engine {
     const secretFix = !manual && run.shipSecretFix === true && effectiveRecovery(cfg);
     const envEntries = [...(this.d.secrets?.() ?? []).map((value) => ({ name: 'SECRET', value, multiline: false })), ...this.envEntriesFor(repo, true)];
     let excluded: { dropped: string[]; kept: string[] } | null = null;
-    const secretExclude = async (ctx: { repoRoot: string; commits: string[]; files: string[]; range: string[] }): Promise<FixtureEdits | null> => {
+    const secretExclude = async (ctx: { repoRoot: string; commits: string[]; files: string[]; range: string[]; unscannable?: string[] }): Promise<FixtureEdits | null> => {
       const out = await shipExcludeEdits(ctx.repoRoot, ctx, envEntries);
       excluded = { dropped: out.dropped, kept: out.kept };
       return out.edits;
@@ -1788,15 +1857,23 @@ export class Engine {
     const safeMessage = (sha: string, message: string): string | null =>
       scanTextHit(message, envEntries) ? `${run!.key}: Conductor change (message replaced: it contained a secret-looking value)` : null;
 
+    const unlanded = run.unlanded && run.unlanded.sha === run.commitSha ? run.unlanded : undefined;
     const out = await ship({
       repoRoot: repo.path,
       remote,
       key: run.key,
-      ...(secretFix ? { forceFallback: true, messageFor: safeMessage } : {}),
+      // B-3: identity fields flagged by the scan are re-authored to the signer (the fallback when the signer itself hits)
+      ...(secretFix ? { forceFallback: true, messageFor: safeMessage, identityHit: (text: string) => scanTextHit(text, envEntries) } : {}),
+      // S13 (N14): a change that is not on the person's branch goes only to a conductor/ name, never the branch they track
+      ...(unlanded ? { forceFallback: true } : {}),
+      // C2 / C4 / N9 / H7: the saved name first; this card's own commits only when the range holds foreign work; squash past 500
+      ...(run.shipTarget ? { savedTarget: run.shipTarget } : {}),
+      ...(manual ? {} : { own, deadOwners, squash: true }),
+      ...(fallbackIdentity ? { fallbackIdentity: true } : {}),
       tip: run.shipSha && run.shipBase === run.commitSha ? run.shipSha : run.commitSha, // the scanned (possibly re-authored) commit, while the card's own commit is unchanged
       recordedShas: recorded,
       owners,
-      identity: run.shipIdentity,
+      identity,
       developerIdentity: cfg.developerIdentity ?? null,
       envEntries,
       ...(manual ? {} : { fixtureRewrite: secretFix ? secretExclude : fixtureRewrite }), // the builder-rewrite loop is Complete auto only
@@ -1826,6 +1903,7 @@ export class Engine {
             if (mine) {
               x.shipSha = p.sha;
               x.shipBase = x.commitSha;
+              if (p.fallback) x.shipTarget = p.target; // C2: saved BEFORE the push and reused on every retry
               if (Object.keys(map).length) {
                 x.history.push({ ts: this.clock.now(), text: `Ship rewrote ${Object.keys(map).length} unpushed commit(s) so they carry your name and no agent trailers (your checkout is unchanged)` });
                 Effects.enqueue(x, `ship-rewrite:${p.sha}`, { kind: 'comment', payload: { body: `🤖 **Commits adjusted before pushing** — ${Object.keys(map).length} unpushed commit(s) now carry your git name, and agent trailers were removed from their messages. Your local branch was not changed.` } }, secretsNow);
@@ -1876,7 +1954,22 @@ export class Engine {
         r.history.push({ ts: this.clock.now(), text: redact(note, secrets) });
         Effects.enqueue(r, `ship-dropped:${pushedSha}`, { kind: 'comment', payload: { body: `🤖 **Left out of the push** — ${note}` } }, secrets);
       }
+      // Slice C: what this push was, in fixed sentences (names and short ids only, never a value)
+      const notes: string[] = [];
+      const pr = out.prepared;
+      notes.push(pr.signedAsFallback ? 'Signed as the fallback identity TechTeamConductor <support@bargainn.io>, because no usable git name and email were recorded before the build.' : fallbackIdentity ? '' : identity && run!.shipIdentity && identity.name === run!.shipIdentity.name && identity.email === run!.shipIdentity.email ? 'Signed with your git identity recorded before the build.' : 'Signed with your developer identity from the settings.');
+      if (pr.leftOut?.length) notes.push(`Only this card’s own commits were pushed, put on the remote branch as new commits; left out: ${pr.leftOut.slice(0, 8).join(', ')}${pr.leftOut.length > 8 ? ` and ${pr.leftOut.length - 8} more` : ''}.`);
+      if (pr.squashed) notes.push(`${pr.squashed} commits were squashed into one commit per card (each keeps its ticket key).`);
+      if (pr.reauthored?.length) notes.push(`The author and committer of ${pr.reauthored.slice(0, 8).join(', ')} carried a secret-looking value and were replaced with the push identity. Your local branch still has them: rotate that credential.`);
+      if (unlanded) notes.push(`Not landed on your checkout; pushed only to ${out.prepared.target}. Cards that depend on this one build without this change.`);
+      for (const n of notes.filter(Boolean)) r.history.push({ ts: this.clock.now(), text: truncate(redact(n, secrets), 400) });
+      if (unlanded) {
+        r.unlandedPushedTo = out.prepared.target;
+        r.unlanded = undefined;
+        Effects.enqueue(r, `ship-unlanded:${pushedSha}`, { kind: 'comment', payload: { body: `🤖 **Not landed; pushed to \`${out.prepared.target}\`** — this change could not be put on your checkout, so it was pushed only to that conductor/ branch. Cards that depend on this one build without it.` } }, secrets);
+      }
     });
+    if (unlanded) await this.stages.releaseUnlanded(repo, unlanded).catch((e) => log.warn(`${key}: could not remove the unlanded pin: ${errMsg(e)}`));
     await this.effects.flush(key).catch(() => undefined);
     this.changed();
     return null;

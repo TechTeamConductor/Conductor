@@ -203,6 +203,8 @@ if (step.attemptPush) {
   const r = spawnSync('git', ['push', ...(step.attemptPush === true ? ['origin', 'HEAD:refs/heads/probe'] : step.attemptPush)], { cwd: workspace, encoding: 'utf8' });
   out({ type: 'tool_call', subtype: 'completed', call_id: 'push', tool_call: { shellToolCall: { args: { command: 'git push' }, result: { success: { exitCode: r.status ?? -1, stdout: r.stdout, stderr: r.stderr } } } }, session_id: sid });
 }
+// `gitRun: [[...args]]`: git commands the builder runs in its folder (Slice C C-3 tests: moving the folder onto existing commits)
+for (const args of step.gitRun ?? []) spawnSync('git', args.map(String), { cwd: workspace });
 if (step.commitSelf) {
   spawnSync('git', ['add', '-A'], { cwd: workspace });
   spawnSync('git', ['-c', 'user.name=Agent', '-c', 'user.email=agent@example.com', 'commit', '-q', '-m', String(step.commitMessage ?? 'agent committed by itself')], { cwd: workspace });

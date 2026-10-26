@@ -70,7 +70,6 @@ export function activityOf(run: Run, cfg: Config, now: number): string {
     case 'needs_human':
       return run.needsHuman ? truncate(run.needsHuman.reason.replace(/\s+/g, ' '), 200) : 'Stuck resolver';
     case 'paused':
-      if (run.pauseKind === 'recovery' && run.recovery?.placeholder) return `Waiting without running agents — a person's Retry is needed for now: ${truncate(run.recovery.lastReason, 160)}`;
       if (run.pauseKind === 'recovery' && run.recovery) return `Self-recovering — next check ${new Date(run.recovery.nextAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}: ${truncate(run.recovery.lastReason, 160)}`;
       return `Waiting for the usage limit — the resolver will resume it (${new Date(run.pausedUntil ?? now).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}: ${truncate(run.pauseReason ?? 'usage limit', 120)})`;
     case 'parked':
@@ -162,7 +161,7 @@ export function toSummary(run: Run, cfg: Config, now: number): ApiRunSummary {
     moved: run.moved ? { kind: run.moved.kind, restarted: run.moved.restarted, note: run.moved.note, at: run.moved.at, ...(run.moved.reason ? { reason: run.moved.reason } : {}) } : null,
     // Recovery ladder: only while the card waits on it (fixed sentences and counters; the stop's own text stays in the timeline)
     recovery: st === 'paused' && run.pauseKind === 'recovery' && run.recovery
-      ? { rung: run.recovery.rung, attempt: run.recovery.attempts, nextAt: run.recovery.nextAt, lastReason: run.recovery.lastReason, placeholder: run.recovery.placeholder }
+      ? { rung: run.recovery.rung, attempt: run.recovery.attempts, nextAt: run.recovery.nextAt, lastReason: run.recovery.lastReason }
       : null,
   };
 }

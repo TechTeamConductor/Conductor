@@ -16,11 +16,17 @@ import { join } from 'node:path';
 import { redact } from '../redact.ts';
 import { git } from './exec.ts';
 import { withRepoLock } from './worktree.ts';
-import { AGENT_TERMS, checkPerson, cleanRemoteText, isAgentIdentity } from './push-ticket.ts';
+import { AGENT_TERMS, FALLBACK_IDENTITY, checkPerson, cleanRemoteText, isAgentIdentity, isFallbackIdentity } from './push-ticket.ts';
 import type { Person } from './push-ticket.ts';
+/** The identity checks the engine needs to choose a signer (D4), re-exported so the engine never imports push-ticket.ts (static test). */
+export { FALLBACK_IDENTITY, checkPerson, validDeveloperIdentity } from './push-ticket.ts';
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 const MAX_RANGE = 500;
+/** H7: past this even a per-card squash is not attempted (the range is not read). */
+const HARD_RANGE = 5000;
+/** C2/N13: conductor/<name>, then <name>-2 … -5. */
+export const SUFFIX_MAX = 5;
 const NET_TIMEOUT_MS = 30_000;
 const PUSH_TIMEOUT_MS = 60_000;
 const REJECTED_SEGMENTS = new Set(['main', 'master', 'trunk', 'develop', 'dev', 'head']);
@@ -30,11 +36,12 @@ export interface EnvEntry {
   value: string;
   multiline?: boolean;
 }
-export type ScanResult = { ok: true } | { ok: false; reason: string; commits: string[]; files: string[] };
+/** `unscannable` (Reviewer R5): files whose change alone is past the scan's output limit. The last step leaves them out of the push. */
+export type ScanResult = { ok: true } | { ok: false; reason: string; commits: string[]; files: string[]; unscannable?: string[] };
 export type ScanFn = (opts: { repoRoot: string; tip: string; excludeTips: string[]; envEntries: EnvEntry[]; maxCommitBytes?: number }) => Promise<ScanResult>;
 /** sha (as it is in the range when asked) -> { repo path -> new content, or null to delete the file }. */
 export type FixtureEdits = Record<string, Record<string, string | null>>;
-export type FixtureRewriteFn = (ctx: { repoRoot: string; reason: string; commits: string[]; files: string[]; /** Slice B: every commit that would be pushed, oldest first (full ids) */ range: string[] }) => Promise<FixtureEdits | null>;
+export type FixtureRewriteFn = (ctx: { repoRoot: string; reason: string; commits: string[]; files: string[]; /** Slice B: every commit that would be pushed, oldest first (full ids) */ range: string[]; /** Slice C: files too large to scan */ unscannable?: string[] }) => Promise<FixtureEdits | null>;
 
 export interface ShipInput {
   repoRoot: string;
@@ -68,6 +75,28 @@ export interface ShipInput {
   forceFallback?: boolean;
   /** Slice B: a replacement message for an unpublished Conductor commit whose message carries a secret-looking value (null = keep). */
   messageFor?: (sha: string, message: string) => string | null;
+  /**
+   * D4 (Slice C): `identity` is the fixed fallback identity. Set by the engine ONLY when the snapshot is missing or unusable, no valid
+   * developerIdentity exists and no agent runs in the repository (Security R1). Never written to git config.
+   */
+  fallbackIdentity?: boolean;
+  /** C2: the conductor/ name saved on the run. Retried first, so a crash between persist and push never makes a second name. */
+  savedTarget?: string;
+  /**
+   * C4/N13/N9 (automatic Ship only): this card's own recorded commits. When the range holds a commit Conductor did not make, or one of a
+   * card that will never finish (`deadOwners`), only these are replayed, onto the live remote base, and pushed only to conductor/.
+   * Membership is `recordedShas` AND this list AND the subject `KEY: ` (never author, committer or trailer alone).
+   */
+  own?: readonly string[];
+  /** Keys of cards that will never finish (canceled or deleted): their commits are left out by the replay, never waited for (N9). */
+  deadOwners?: readonly string[];
+  /** H7 (automatic Ship only): more than 500 all-recorded commits are squashed per card (each keeps its ticket key). */
+  squash?: boolean;
+  /**
+   * B-3: the scan's own hit test. When the scan flags the author/committer fields of recorded, unpublished commits, both fields become the
+   * signer; when the signer itself hits, this push is signed as the fallback identity. Absent = off.
+   */
+  identityHit?: (text: string) => boolean;
 }
 
 /**
@@ -96,6 +125,14 @@ export interface Prepared {
   alreadyPublished: boolean;
   /** Commits that will leave the machine, oldest first. */
   range: string[];
+  /** C4: the pushed copy is a replay of this card's own commits; these commits in the range were left out (names, never values). */
+  leftOut?: string[];
+  /** H7: how many commits were squashed per card (0 or absent = none). */
+  squashed?: number;
+  /** B-3: short ids of recorded commits whose author and committer were re-authored because the scan flagged those fields. */
+  reauthored?: string[];
+  /** D4: this push is signed as the fallback identity. */
+  signedAsFallback?: boolean;
 }
 export type PrepareResult = { ok: true; prepared: Prepared } | Hold;
 export interface PushInput {
@@ -249,11 +286,19 @@ export async function validateTarget(repoRoot: string, remote: string, target: s
   return { ok: true, t: targetOf(v.info, target) };
 }
 
+/** C2/N13: the fallback names in the order they are tried: conductor/<name|KEY>, then -2 … -5. */
+export function fallbackCandidates(branch: string | null, key: string): string[] {
+  const first = fallbackBranchName(branch, key);
+  return [first, ...Array.from({ length: SUFFIX_MAX - 1 }, (_, i) => `${first}-${i + 2}`)];
+}
+
 /**
  * Pick the branch to push `tip` to. Direct (the checked-out branch) unless it is detached, protected, invalid, the live default branch, or the remote
- * branch would not fast-forward; then conductor/<name|KEY>. Never a force; a fallback that itself would not fast-forward holds.
+ * branch would not fast-forward; then a conductor/ name (C2): a name that already holds `tip` wins (one commit never goes to two names), then
+ * the saved name, then the first that is absent on the live remote or a fast-forward. Every name passes the same checks. Never a force; when
+ * all five have diverged, it holds and tries again later.
  */
-async function chooseTarget(root: string, info: RemoteInfo, branch: string | null, key: string, tip: string, forceFallback = false): Promise<{ ok: true; t: Target; fallback: boolean } | Hold> {
+async function chooseTarget(root: string, info: RemoteInfo, branch: string | null, key: string, tip: string, forceFallback = false, saved?: string): Promise<{ ok: true; t: Target; fallback: boolean } | Hold> {
   const contains = async (liveTip: string): Promise<'same' | 'ff' | 'published' | 'diverged'> => {
     if (liveTip === tip) return 'same';
     if (!(await hasObject(root, liveTip))) return 'diverged';
@@ -270,11 +315,19 @@ async function chooseTarget(root: string, info: RemoteInfo, branch: string | nul
     if (!t.liveTip || (await contains(t.liveTip)) !== 'diverged') return { ok: true, t, fallback: false };
   }
   if (!/^[A-Za-z][A-Za-z0-9]{0,15}-\d{1,9}$/.test(key)) return hold('The ticket key is not usable for a fallback branch name, so nothing is pushed.');
-  const name = fallbackBranchName(branch, key);
-  if (badTargetName(name) || !(await refOk(root, name)) || isDefaultBranch(info, name)) return hold('No safe branch to push to was found. Nothing was pushed.');
-  const t = targetOf(info, name);
-  if (t.liveTip && (await contains(t.liveTip)) === 'diverged') return hold(`The remote branch ${name} has commits Conductor does not have, so it is not a fast-forward. Nothing was forced.`);
-  return { ok: true, t, fallback: true };
+  const names: string[] = [];
+  for (const n of fallbackCandidates(branch, key)) if (!badTargetName(n) && !isDefaultBranch(info, n) && (await refOk(root, n))) names.push(n);
+  if (!names.length) return hold('No safe branch to push to was found. Nothing was pushed.');
+  const state = new Map<string, 'free' | 'same' | 'ff' | 'published' | 'diverged'>();
+  for (const n of names) {
+    const live = targetOf(info, n).liveTip;
+    state.set(n, live ? await contains(live) : 'free');
+  }
+  const holds = names.find((n) => state.get(n) === 'same' || state.get(n) === 'published');
+  const usable = (n: string): boolean => state.get(n) === 'free' || state.get(n) === 'ff';
+  const pick = holds ?? (saved && names.includes(saved) && usable(saved) ? saved : names.find(usable));
+  if (!pick) return hold(`The remote branches ${names[0]} and ${names.length > 1 ? `${names[1]} … ${names[names.length - 1]}` : 'its suffix names'} all have commits Conductor does not have, so none of them is a fast-forward. Nothing was forced. Conductor tries again later.`);
+  return { ok: true, t: targetOf(info, pick), fallback: true };
 }
 
 function sanitize(text: string, urls: readonly string[]): string {
@@ -390,6 +443,8 @@ export async function applyEdits(repoRoot: string, tree: string, edits: Record<s
 interface Replayed {
   tip: string;
   map: Record<string, string>;
+  /** B-3: commits whose author and committer were re-authored because the scan flagged those fields (old ids). */
+  reauthored: string[];
 }
 
 /**
@@ -405,14 +460,19 @@ async function replay(
   edits: FixtureEdits,
   keyFor?: (sha: string, message: string) => string | null,
   messageFor?: (sha: string, message: string) => string | null,
+  /** `onto` (C4): rebuild every commit onto this base (a live remote tip), oldest first. `reauthor` (B-3): set both identity fields to `person`. */
+  opts?: { onto?: string; reauthor?: (c: Info) => boolean },
 ): Promise<Replayed | string> {
   const map: Record<string, string> = {};
-  let newParent: string | null = null;
-  let changed = false;
+  const reauthored: string[] = [];
+  let newParent: string | null = opts?.onto ?? null;
+  let changed = !!opts?.onto;
   for (const c of infos) {
     const oldParent = c.parents[0]!;
-    const authorAgent = isAgentIdentity(c.an, c.ae, developer);
-    const committerAgent = isAgentIdentity(c.cn, c.ce, developer);
+    const forced = opts?.reauthor?.(c) === true;
+    if (forced) reauthored.push(c.sha);
+    const authorAgent = forced || isAgentIdentity(c.an, c.ae, developer, person);
+    const committerAgent = forced || isAgentIdentity(c.cn, c.ce, developer, person);
     const replaced = messageFor?.(c.sha, c.message) ?? null;
     const msg = withTicketKey(cleanMessage(replaced ?? c.message), keyFor?.(c.sha, c.message));
     const dirty = msg.trimEnd() !== c.message.replace(/\r\n/g, '\n').trimEnd();
@@ -428,7 +488,7 @@ async function replay(
       tree = (await git(repoRoot, ['rev-parse', `${c.sha}^{tree}`])).stdout.trim();
     } else {
       const mt = await git(repoRoot, ['merge-tree', '--write-tree', `--merge-base=${oldParent}`, base, c.sha]);
-      if (mt.code !== 0) return `commit ${short(c.sha)} no longer applies cleanly after an earlier commit was rewritten`;
+      if (mt.code !== 0) return opts?.onto ? `commit ${short(c.sha)} conflicts with the remote branch` : `commit ${short(c.sha)} no longer applies cleanly after an earlier commit was rewritten`;
       tree = mt.stdout.split('\n')[0]!.trim();
     }
     if (!SHA_RE.test(tree)) return `could not rebuild commit ${short(c.sha)}`;
@@ -454,7 +514,35 @@ async function replay(
       changed = true;
     }
   }
-  return { tip: newParent ?? infos[infos.length - 1]!.sha, map };
+  return { tip: newParent ?? infos[infos.length - 1]!.sha, map, reauthored };
+}
+
+/**
+ * H7 (C4, N13): squash a range that is ALL recorded, per card: each run of consecutive commits of one card becomes one commit with that
+ * card's ticket key, the final tree of the run, the signer as author and committer, and the last commit's dates (a rerun makes the same ids).
+ */
+async function squashPerCard(repoRoot: string, infos: Info[], person: Person, keyOf: (sha: string) => string): Promise<Replayed | string> {
+  const map: Record<string, string> = {};
+  let parent = infos[0]!.parents[0]!;
+  for (let i = 0; i < infos.length; ) {
+    const k = keyOf(infos[i]!.sha);
+    let j = i;
+    while (j + 1 < infos.length && keyOf(infos[j + 1]!.sha) === k) j++;
+    const group = infos.slice(i, j + 1);
+    const last = group[group.length - 1]!;
+    const tree = (await git(repoRoot, ['rev-parse', `${last.sha}^{tree}`])).stdout.trim();
+    if (!SHA_RE.test(tree)) return `could not read commit ${short(last.sha)}`;
+    const subject = cleanMessage(group[0]!.message).split('\n')[0]!.replace(/^\s*[A-Za-z][A-Za-z0-9]{0,15}-\d{1,9}:\s*/, '');
+    const msg = `${k}: ${subject} (${group.length} commits squashed by Conductor)\n`;
+    const env = { GIT_AUTHOR_NAME: person.name, GIT_AUTHOR_EMAIL: person.email, GIT_AUTHOR_DATE: last.ad, GIT_COMMITTER_NAME: person.name, GIT_COMMITTER_EMAIL: person.email, GIT_COMMITTER_DATE: last.cd };
+    const made = await git(repoRoot, ['-c', 'commit.gpgsign=false', 'commit-tree', tree, '-p', parent, '-F', '-'], { env, input: msg });
+    const sha = made.stdout.trim();
+    if (made.code !== 0 || !SHA_RE.test(sha)) return `could not write the squashed commit for ${k}`;
+    for (const c of group) map[c.sha] = sha;
+    parent = sha;
+    i = j + 1;
+  }
+  return { tip: parent, map, reauthored: [] };
 }
 
 const tempRef = (remote: string, target: string): string => `refs/conductor/ship/${createHash('sha256').update(`${remote}\0${target}`).digest('hex').slice(0, 24)}`;
@@ -471,11 +559,11 @@ async function defaultScan(): Promise<ScanFn | null> {
 }
 
 /** Violations that stop a push: merge/root commits, agent identity (author AND committer), agent trailers. First one wins. */
-function rangeProblem(infos: Info[], developer: Person | null | undefined, owners: Readonly<Record<string, string>>, back: Record<string, string>): string | null {
+function rangeProblem(infos: Info[], developer: Person | null | undefined, owners: Readonly<Record<string, string>>, back: Record<string, string>, signer: Person): string | null {
   for (const c of infos) {
     const who = nameOf(c.sha, owners, back);
     if (c.parents.length !== 1) return `${who} is a ${c.parents.length === 0 ? 'root' : 'merge'} commit. Conductor does not push merge commits.`;
-    if (isAgentIdentity(c.an, c.ae, developer) || isAgentIdentity(c.cn, c.ce, developer)) return `${who} still carries an agent name as author or committer. Set git user.name/user.email to your own name.`;
+    if (isAgentIdentity(c.an, c.ae, developer, signer) || isAgentIdentity(c.cn, c.ce, developer, signer)) return `${who} still carries an agent name as author or committer. Set git user.name/user.email to your own name.`;
     if (messageHasAgentTrailer(c.message)) return `${who} has an agent trailer in its message.`;
   }
   return null;
@@ -500,57 +588,15 @@ async function prepareUnlocked(input: ShipInput): Promise<PrepareResult> {
   if (!insp.ok) return insp;
   const tipRef = (await git(root, ['rev-parse', '--verify', '--quiet', `${input.tip ?? 'HEAD'}^{commit}`])).stdout.trim();
   if (!SHA_RE.test(tipRef)) return hold('There is nothing to ship: the commit to push does not exist.');
-  const chosen = await chooseTarget(root, insp.info, branch, input.key, tipRef, input.forceFallback === true);
-  if (!chosen.ok) return chosen;
-  const t = chosen.t;
   const owners = input.owners ?? {};
   const recorded = new Set(input.recordedShas.filter((s) => SHA_RE.test(s)));
-
-  // Idempotent: the remote branch already holds this commit (a crash after the push, or a second click).
-  if (t.liveTip && (t.liveTip === tipRef || ((await hasObject(root, t.liveTip)) && (await isAncestor(root, tipRef, t.liveTip))))) {
-    return { ok: true, prepared: { sha: tipRef, replacements: {}, remote: t.remote, target: t.target, checkedOut: branch, headSha: head, fallback: chosen.fallback, alreadyPublished: true, range: [] } };
-  }
-
-  // 1. identity: the developer, from the snapshot taken before any agent ran
-  const me = input.identity ? checkPerson(input.identity.name, input.identity.email, input.developerIdentity) : await live(root, input.developerIdentity);
-  if (!me.ok) return hold(me.detail);
-
-  // 2. range = the commits that would leave the machine
-  const local = t.liveTip ? await hasObject(root, t.liveTip) : false;
+  const dead = new Set(input.deadOwners ?? []);
+  let forced = input.forceFallback === true;
   // only LIVE ls-remote tips that exist locally bound the range. A tracking ref can be stale (branch deleted or purged on the remote), and
   // excluding through it would push commits that were never scanned.
   const publishedTips: string[] = [];
-  for (const s of t.liveHeads) if (SHA_RE.test(s) && !publishedTips.includes(s) && (await hasObject(root, s))) publishedTips.push(s);
-  const exclude = t.liveTip && local ? [t.liveTip] : publishedTips;
-  const range = await rangeOf(root, tipRef, exclude);
-  if (!range) return hold('Could not work out which commits would be pushed.');
-  if (range.length > MAX_RANGE) return hold(`More than ${MAX_RANGE} commits would be pushed. Ship holds.`);
-  let infos = await infoOf(root, range);
-  if (!infos) return hold('Could not read the commits that would be pushed.');
-  for (const c of infos) {
-    if (c.parents.length !== 1) return hold(`${nameOf(c.sha, owners, {})} is a ${c.parents.length === 0 ? 'root' : 'merge'} commit. Conductor does not push merge commits.`);
-    if (!recorded.has(c.sha)) {
-      if (owners[c.sha]) return hold(`Blocked by ${nameOf(c.sha, owners, {})}: its card is not finished (or was canceled), and its commit is on the branch below this one. It is pushed only once that card is done.`);
-      return hold(`${nameOf(c.sha, owners, {})} is not one Conductor made. Conductor never pushes work you did not hand over. Push or move it first.`);
-    }
-  }
+  for (const s of insp.info.heads) if (SHA_RE.test(s) && !publishedTips.includes(s) && (await hasObject(root, s))) publishedTips.push(s);
 
-  // 3. reauthor + message cleanup. Only commits that need it; only unpublished ones; never the checked-out branch.
-  const developer = input.developerIdentity;
-  // UNPUBLISHED commits Conductor recorded whose subject lacks the ticket key get `KEY: ` prepended by the replay. Never a published or non-Conductor commit.
-  // The owning card's key when known. A recorded commit with no known owner (e.g. a replacement sha from an earlier pass) already
-  // carrying some ticket key is left alone, so a rerun never double-prefixes.
-  const keyFor = (sha: string, message: string): string | null => {
-    if (!recorded.has(sha) && !recorded.has(back[sha] ?? '')) return null;
-    const owner = owners[sha] ?? owners[back[sha] ?? ''];
-    if (owner) return owner;
-    return subjectHasAnyKey(message) ? null : input.key;
-  };
-  const lacksKey = (c: Info): boolean => {
-    const k = keyFor(c.sha, c.message);
-    return !!k && TICKET_KEY_RE.test(k) && !subjectHasKey(c.message, k);
-  };
-  const needs = (list: Info[]): Info[] => list.filter((c) => isAgentIdentity(c.an, c.ae, developer) || isAgentIdentity(c.cn, c.ce, developer) || messageHasAgentTrailer(c.message) || lacksKey(c));
   const back: Record<string, string> = {};
   const replacements: Record<string, string> = {};
   const fold = (map: Record<string, string>): void => {
@@ -560,15 +606,137 @@ async function prepareUnlocked(input: ShipInput): Promise<PrepareResult> {
       back[n] = origin;
     }
   };
-  let finalTip = tipRef;
-  const rewrite = async (edits: FixtureEdits): Promise<string | null> => {
-    const pending = needs(infos!).concat(infos!.filter((c) => edits[c.sha]));
-    for (const c of pending) {
-      for (const p of publishedTips) if (p === c.sha || (await isAncestor(root, c.sha, p))) return `${nameOf(c.sha, owners, back)} is already on the remote, so it cannot be rewritten.`;
+  const extra: Pick<Prepared, 'leftOut' | 'squashed' | 'reauthored' | 'signedAsFallback'> = {};
+
+  // where `tip` goes, and the commits that would leave the machine. Idempotent: the remote branch already holds `tip` (a crash after the push, a second click).
+  type Placed = { t: Target; fallback: boolean; exclude: string[]; range: string[] };
+  const place = async (tip: string): Promise<Placed | Hold | { published: Prepared }> => {
+    const chosen = await chooseTarget(root, insp.info, branch, input.key, tip, forced, input.savedTarget);
+    if (!chosen.ok) return chosen;
+    const t = chosen.t;
+    if (t.liveTip && (t.liveTip === tip || ((await hasObject(root, t.liveTip)) && (await isAncestor(root, tip, t.liveTip))))) {
+      return { published: { sha: tip, replacements: { ...replacements }, remote: t.remote, target: t.target, checkedOut: branch, headSha: head, fallback: chosen.fallback, alreadyPublished: true, range: [], ...extra } };
     }
-    const out = await replay(root, infos!, me.person, developer, edits, keyFor, input.messageFor);
-    if (typeof out === 'string') return out;
+    const local = t.liveTip ? await hasObject(root, t.liveTip) : false;
+    const exclude = t.liveTip && local ? [t.liveTip] : publishedTips;
+    const range = await rangeOf(root, tip, exclude);
+    if (!range) return hold('Could not work out which commits would be pushed.');
+    return { t, fallback: chosen.fallback, exclude, range };
+  };
+  const placed = async (tip: string): Promise<{ p: Placed; infos: Info[] } | Hold | { published: Prepared }> => {
+    const p = await place(tip);
+    if ('published' in p || !('t' in p)) return p;
+    if (p.range.length > MAX_RANGE && input.squash !== true) return hold(`More than ${MAX_RANGE} commits would be pushed. Ship holds.`);
+    if (p.range.length > HARD_RANGE) return hold(`More than ${HARD_RANGE} commits would be pushed. Ship holds.`);
+    const infos = await infoOf(root, p.range);
+    if (!infos) return hold('Could not read the commits that would be pushed.');
+    return { p, infos };
+  };
+  const finish = (r: { p: Placed; infos: Info[] } | Hold | { published: Prepared }): PrepareResult | null => {
+    if ('published' in r) return { ok: true, prepared: r.published };
+    if ('ok' in r) return r;
+    return null;
+  };
+
+  let tip = tipRef;
+  let cur = await placed(tip);
+  const early = finish(cur);
+  if (early) return early;
+  let { p, infos } = cur as { p: Placed; infos: Info[] };
+
+  // 1. identity: the developer, from the snapshot taken before any agent ran (or, engine-decided, the D4 fallback). Never a live re-read here.
+  const me = input.identity ? checkPerson(input.identity.name, input.identity.email, input.developerIdentity, { fallback: input.fallbackIdentity === true }) : await live(root, input.developerIdentity);
+  if (!me.ok) return hold(me.detail);
+  let signer: Person = me.person;
+  // B-3: a signer that itself hits the scan is unusable under D4: this push is signed as the fixed, value-free fallback
+  if (input.identityHit && input.identityHit(`${signer.name}\n${signer.email}`)) signer = { ...FALLBACK_IDENTITY };
+  if (isFallbackIdentity(signer.name, signer.email)) extra.signedAsFallback = true;
+  const developer = input.developerIdentity;
+
+  // UNPUBLISHED commits Conductor recorded whose subject lacks the ticket key get `KEY: ` prepended by the replay. Never a published or non-Conductor commit.
+  // The owning card's key when known. A recorded commit with no known owner (e.g. a replacement sha from an earlier pass) already
+  // carrying some ticket key is left alone, so a rerun never double-prefixes.
+  const keyFor = (sha: string, message: string): string | null => {
+    if (!recorded.has(sha) && !recorded.has(back[sha] ?? '')) return null;
+    const owner = owners[sha] ?? owners[back[sha] ?? ''];
+    if (owner) return owner;
+    return subjectHasAnyKey(message) ? null : input.key;
+  };
+  // B-3: only commits the scan flagged for their identity fields, only recorded (never a commit Conductor did not make), only when they hit
+  const flaggedIdentity = new Set<string>();
+  const reauthor = (c: Info): boolean => !!input.identityHit && flaggedIdentity.has(c.sha) && (recorded.has(c.sha) || recorded.has(back[c.sha] ?? '')) && input.identityHit(`${c.an}\n${c.ae}\n${c.cn}\n${c.ce}`);
+
+  // 2. every commit in the range must be one Conductor recorded (H6, H6b). Automatic Ship (C4, N9, N13): when one is not — a commit of the
+  // person's, a merge, or one of a card that will never finish — ONLY this card's own commits are replayed onto the live remote base, with
+  // plumbing (no index or checkout of the person's), and the copy goes only to a conductor/ name. A card that is still working is waited for.
+  const notMine = (c: Info): boolean => c.parents.length !== 1 || !recorded.has(c.sha);
+  if (infos.some(notMine)) {
+    const waitFor = infos.find((c) => notMine(c) && c.parents.length === 1 && owners[c.sha] && !dead.has(owners[c.sha]!));
+    if (!input.own || waitFor) {
+      for (const c of waitFor ? [waitFor] : infos) {
+        if (c.parents.length !== 1) return hold(`${nameOf(c.sha, owners, {})} is a ${c.parents.length === 0 ? 'root' : 'merge'} commit. Conductor does not push merge commits.`);
+        if (!recorded.has(c.sha)) {
+          if (owners[c.sha]) return hold(`Blocked by ${nameOf(c.sha, owners, {})}: its card is not finished (or was canceled), and its commit is on the branch below this one. It is pushed only once that card is done.`);
+          return hold(`${nameOf(c.sha, owners, {})} is not one Conductor made. Conductor never pushes work you did not hand over. Push or move it first.`);
+        }
+      }
+    }
+    const ownSet = new Set((input.own ?? []).filter((s) => SHA_RE.test(s)));
+    const mine = infos.filter((c) => c.parents.length === 1 && recorded.has(c.sha) && ownSet.has(c.sha) && subjectHasKey(c.message, input.key));
+    if (!mine.length) return hold(`None of the commits that would be pushed is ${input.key}'s own, so nothing is pushed. Conductor tries again later.`);
+    const base = await replayBase(root, insp.info, branch, tip);
+    if (!base) return hold('There is no branch on the remote to put this card’s own commits on, so nothing is pushed. Conductor tries again later.');
+    const keep = new Set(mine.map((c) => c.sha));
+    extra.leftOut = infos.filter((c) => !keep.has(c.sha)).map((c) => nameOf(c.sha, owners, {})).slice(0, 20);
+    const out = await replay(root, mine, signer, developer, {}, keyFor, input.messageFor, { onto: base, reauthor });
+    if (typeof out === 'string') return hold(`This card’s own commits could not be put on the remote branch without a conflict (${out}). Nothing was dropped and nothing was pushed. Conductor tries again when the remote branch moves.`);
     fold(out.map);
+    for (const n of Object.values(out.map)) recorded.add(n);
+    tip = out.tip;
+    forced = true; // N13: a replayed copy goes only to a conductor/ name
+    cur = await placed(tip);
+    const e2 = finish(cur);
+    if (e2) return e2;
+    ({ p, infos } = cur as { p: Placed; infos: Info[] });
+    if (infos.some(notMine)) return hold('The replayed commits still include one Conductor did not make, so nothing is pushed.');
+  }
+
+  // 3. H7: more than 500 commits, all recorded: squash per card (each pushed commit keeps its own ticket key). Never over a foreign commit.
+  if (infos.length > MAX_RANGE) {
+    if (infos.some(notMine)) return hold(`More than ${MAX_RANGE} commits would be pushed and not all of them are Conductor’s, so they are not squashed. Ship holds.`);
+    for (const c of infos) for (const pub of publishedTips) if (pub === c.sha || (await isAncestor(root, c.sha, pub))) return hold(`${nameOf(c.sha, owners, back)} is already on the remote, so it cannot be squashed.`);
+    const keyOf = (sha: string): string => owners[sha] ?? owners[back[sha] ?? ''] ?? input.key;
+    const sq = await squashPerCard(root, infos, signer, keyOf);
+    if (typeof sq === 'string') return hold(sq);
+    fold(sq.map);
+    for (const n of Object.values(sq.map)) recorded.add(n);
+    extra.squashed = infos.length;
+    tip = sq.tip;
+    cur = await placed(tip);
+    const e3 = finish(cur);
+    if (e3) return e3;
+    ({ p, infos } = cur as { p: Placed; infos: Info[] });
+  }
+  const t = p.t;
+  const exclude = p.exclude;
+
+  // 4. reauthor + message cleanup. Only commits that need it; only unpublished ones; never the checked-out branch.
+  const lacksKey = (c: Info): boolean => {
+    const k = keyFor(c.sha, c.message);
+    return !!k && TICKET_KEY_RE.test(k) && !subjectHasKey(c.message, k);
+  };
+  const needs = (list: Info[]): Info[] => list.filter((c) => isAgentIdentity(c.an, c.ae, developer, signer) || isAgentIdentity(c.cn, c.ce, developer, signer) || messageHasAgentTrailer(c.message) || lacksKey(c));
+  let finalTip = tip;
+  const rewrite = async (edits: FixtureEdits): Promise<string | null> => {
+    const pending = needs(infos).concat(infos.filter((c) => edits[c.sha] || reauthor(c)));
+    for (const c of pending) {
+      for (const pub of publishedTips) if (pub === c.sha || (await isAncestor(root, c.sha, pub))) return `${nameOf(c.sha, owners, back)} is already on the remote, so it cannot be rewritten.`;
+    }
+    const out = await replay(root, infos, signer, developer, edits, keyFor, input.messageFor, { reauthor });
+    if (typeof out === 'string') return out;
+    if (out.reauthored.length) extra.reauthored = [...new Set([...(extra.reauthored ?? []), ...out.reauthored.map(short)])];
+    fold(out.map);
+    for (const n of Object.values(out.map)) if (recorded.has(back[n] ?? '')) recorded.add(n);
     finalTip = out.tip;
     const again = await rangeOf(root, finalTip, exclude);
     const info2 = again ? await infoOf(root, again) : null;
@@ -580,10 +748,10 @@ async function prepareUnlocked(input: ShipInput): Promise<PrepareResult> {
     const err = await rewrite({});
     if (err) return hold(err);
   }
-  let problem = rangeProblem(infos, developer, owners, back);
+  let problem = rangeProblem(infos, developer, owners, back, signer);
   if (problem) return hold(problem);
 
-  // 4. scan the final range (the range that is pushed). Fail closed: an unavailable scanner is a hold.
+  // 5. scan the final range (the range that is pushed). Fail closed: an unavailable scanner is a hold.
   const scan = input.scan ?? (await defaultScan());
   if (!scan) return hold('The push scan is not available, so nothing is pushed.');
   const runScan = async (): Promise<ScanResult> => {
@@ -595,10 +763,17 @@ async function prepareUnlocked(input: ShipInput): Promise<PrepareResult> {
   };
   let scanned = await runScan();
   if (!scanned.ok && input.fixtureRewrite) {
+    // B-3: the scan named the identity fields of these commits
+    if (input.identityHit && scanned.files.includes('(commit message or author fields)')) {
+      for (const sh of scanned.commits) {
+        const full = (await git(root, ['rev-parse', '--verify', '--quiet', `${sh}^{commit}`])).stdout.trim();
+        if (SHA_RE.test(full)) flaggedIdentity.add(full);
+      }
+    }
     // fixup the introducing Conductor-only commit; the secret commit leaves the range
     let edits: FixtureEdits | null = null;
     try {
-      edits = await input.fixtureRewrite({ repoRoot: root, reason: redact(scanned.reason), commits: scanned.commits, files: scanned.files, range: infos.map((c) => c.sha) });
+      edits = await input.fixtureRewrite({ repoRoot: root, reason: redact(scanned.reason), commits: scanned.commits, files: scanned.files, range: infos.map((c) => c.sha), unscannable: scanned.unscannable ?? [] });
     } catch {
       edits = null;
     }
@@ -606,7 +781,7 @@ async function prepareUnlocked(input: ShipInput): Promise<PrepareResult> {
     if (edits && Object.keys(edits).length && Object.keys(edits).every((s) => inRange.has(s))) {
       const err = await rewrite(edits);
       if (err) return hold(err);
-      problem = rangeProblem(infos, developer, owners, back);
+      problem = rangeProblem(infos, developer, owners, back, signer);
       if (problem) return hold(problem);
       scanned = await runScan();
     }
@@ -616,12 +791,27 @@ async function prepareUnlocked(input: ShipInput): Promise<PrepareResult> {
     return hold(`Blocked by ${names.length ? names.join(', ') : 'the push scan'}: ${scanned.reason}`, scanned.files.length > 0 ? 'scan_findings' : 'other');
   }
 
-  // 5. the sha that was scanned is the sha that is pushed
+  // 6. the sha that was scanned is the sha that is pushed
   const again = (await git(root, ['rev-parse', '--verify', '--quiet', `${finalTip}^{commit}`])).stdout.trim();
   if (again !== finalTip) return hold('The commit to push changed while it was being checked. Nothing was pushed.');
   const ref = await git(root, ['update-ref', tempRef(t.remote, t.target), finalTip]);
   if (ref.code !== 0) return hold('Could not record the commit to push.');
-  return { ok: true, prepared: { sha: finalTip, replacements, remote: t.remote, target: t.target, checkedOut: branch, headSha: head, fallback: chosen.fallback, alreadyPublished: false, range: infos.map((c) => c.sha) } };
+  return { ok: true, prepared: { sha: finalTip, replacements, remote: t.remote, target: t.target, checkedOut: branch, headSha: head, fallback: p.fallback, alreadyPublished: false, range: infos.map((c) => c.sha), ...extra } };
+}
+
+/**
+ * C4: the base a replay goes onto, always a LIVE remote tip that exists locally (never a tracking ref): the checked-out branch's, else the
+ * remote default branch's, else the newest live branch tip the commit already builds on.
+ */
+async function replayBase(root: string, info: RemoteInfo, branch: string | null, tip: string): Promise<string | null> {
+  const cands = [branch ? info.refs.get(`refs/heads/${branch}`) : undefined, info.defaultRef ? info.refs.get(info.defaultRef) : undefined];
+  for (const c of cands) if (c && SHA_RE.test(c) && (await hasObject(root, c))) return c;
+  let best: string | null = null;
+  for (const h of info.heads) {
+    if (!SHA_RE.test(h) || !(await hasObject(root, h)) || !(await isAncestor(root, h, tip))) continue;
+    if (!best || (await isAncestor(root, best, h))) best = h;
+  }
+  return best;
 }
 
 async function live(root: string, dev: Person | null | undefined): Promise<ReturnType<typeof checkPerson>> {

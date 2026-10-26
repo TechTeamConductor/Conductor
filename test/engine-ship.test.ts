@@ -176,32 +176,28 @@ test('Complete auto without the push consent, and the consent under Per settings
   }
 });
 
-test('an agent git identity holds the card at Ready with the reason; nothing is pushed and dependants are not deadlocked', async () => {
+test('Slice C (D4, updated on purpose): an agent git identity snapshot is never used; Complete auto signs as the fallback identity, never as the agent, and dependants are not deadlocked', async () => {
   const w = await world({ identity: { name: 'Claude Code', email: 'noreply@anthropic.com' } });
   const { h } = w;
   try {
     const first = h.issue('Add the greeting');
     const second = h.board.user.createItem({ projectId: h.projectId, title: 'second', dependsOn: [h.board.item(first)!.id] }).key;
-    await until(h, () => !!h.store.get(second) && h.store.get(second)!.status === 'ready' && !!h.store.get(second)!.shipHold);
+    await until(h, () => !!h.store.get(second) && h.store.get(second)!.status === 'ready' && !!h.store.get(second)!.pushedAt);
     const a = h.run(first);
-    assert.equal(a.status, 'ready', 'a hold never fails the card');
-    assert.match(a.shipHold?.reason ?? '', /agent|your own name/i);
-    assert.equal(a.pushedAt, undefined);
-    assert.equal(toSummary(a, h.cfg, Date.now()).shipHold?.reason, a.shipHold?.reason);
-    assert.deepEqual(w.pushes(), []);
-    assert.equal(w.remoteTip(), '');
-    assert.ok(h.store.get(second), 'the dependant started: a held Ship falls back to Done-gating');
-    // exactly one comment per distinct reason, however many ticks pass
-    for (let i = 0; i < 3; i++) await h.engine.tick();
-    await h.engine.idle();
-    const cards = h.board.comments(h.board.item(first)!.id).filter((c) => /Not pushed yet/.test(c.body));
-    assert.equal(cards.length, 1);
+    assert.equal(a.status, 'ready');
+    assert.ok(a.pushedAt);
+    assert.equal(a.shipHold, undefined);
+    const log = tgit(w.bare, 'log', '--format=%an <%ae>|%cn <%ce>', `refs/heads/${BRANCH}`, '^refs/heads/main');
+    assert.ok(log.split('\n').every((l) => l === 'TechTeamConductor <support@bargainn.io>|TechTeamConductor <support@bargainn.io>'), log);
+    assert.doesNotMatch(log, /Claude|noreply/);
+    assert.ok(a.history.some((x) => /Signed as the fallback identity/.test(x.text)));
+    assert.ok(h.run(second).createdAt >= a.pushedAt!, 'the dependant waited for the push');
   } finally {
     await h.cleanup();
   }
 });
 
-test('a commit of the user\'s own below the card holds Ship, names it, and pushes nothing', async () => {
+test('Slice C (C4, updated on purpose): a commit of the user\'s own below the card is never pushed; only the card\'s own commit is replayed and pushed to conductor/, and the card names what was left out', async () => {
   const w = await world();
   const { h } = w;
   try {
@@ -210,18 +206,21 @@ test('a commit of the user\'s own below the card holds Ship, names it, and pushe
     tgit(h.repoDir, 'commit', '-q', '-m', 'my own unpushed work');
     const mine = tgit(h.repoDir, 'rev-parse', 'HEAD');
     const key = h.issue('Add the greeting');
-    await until(h, () => !!h.store.get(key)?.shipHold);
+    await until(h, () => !!h.store.get(key)?.pushedAt);
     const run = h.run(key);
     assert.equal(run.status, 'ready');
-    assert.match(run.shipHold!.reason, new RegExp(mine.slice(0, 8)));
-    assert.match(run.shipHold!.reason, /not one Conductor made|did not hand over/);
-    assert.deepEqual(w.pushes(), []);
+    assert.equal(run.pushedBranch, 'conductor/feature-work');
+    assert.equal(w.remoteTip(), '', 'never the branch the person tracks');
+    assert.throws(() => tgit(w.bare, 'cat-file', '-e', `${mine}^{commit}`), 'the person\'s commit never leaves');
+    assert.throws(() => tgit(w.bare, 'cat-file', '-e', 'refs/heads/conductor/feature-work:my-wip.txt'));
+    assert.ok(run.history.some((x) => new RegExp(`left out: commit ${mine.slice(0, 8)}`).test(x.text)));
+    assert.equal(tgit(h.repoDir, 'rev-parse', 'HEAD'), run.commitSha, 'the checkout is untouched');
   } finally {
     await h.cleanup();
   }
 });
 
-test('a merge commit in the range holds Ship', async () => {
+test('Slice C (C4, updated on purpose): a merge commit in the range is never pushed; the card\'s own commit is replayed and pushed to conductor/', async () => {
   const w = await world();
   const { h } = w;
   try {
@@ -236,10 +235,12 @@ test('a merge commit in the range holds Ship', async () => {
     tgit(h.repoDir, 'commit', '-q', '-m', 'main work');
     tgit(h.repoDir, 'push', '-q', 'origin', 'main');
     tgit(h.repoDir, 'merge', '-q', '--no-ff', '-m', 'merge side', 'side');
+    const merge = tgit(h.repoDir, 'rev-parse', 'HEAD');
     const key = h.issue('Add the greeting');
-    await until(h, () => !!h.store.get(key)?.shipHold);
-    assert.match(h.run(key).shipHold!.reason, /merge commit/i);
-    assert.deepEqual(w.pushes(), []);
+    await until(h, () => !!h.store.get(key)?.pushedAt);
+    assert.equal(h.run(key).pushedBranch, `conductor/${key}`, 'main is protected: the conductor/<KEY> name');
+    assert.throws(() => tgit(w.bare, 'cat-file', '-e', `${merge}^{commit}`), 'the merge commit never leaves');
+    assert.equal(tgit(w.bare, 'rev-list', '--merges', '--count', `refs/heads/conductor/${key}`), '0');
   } finally {
     await h.cleanup();
   }
@@ -251,9 +252,10 @@ test('Ship rewrites agent-authored unpushed commits to the person, persists befo
   try {
     writeFileSync(join(h.root, 'reject'), 'x');
     const key = h.issue('Add the greeting');
-    await until(h, () => !!h.store.get(key)?.shipHold); // the snapshot is an agent identity: held, nothing pushed
-    assert.match(h.run(key).shipHold!.reason, /agent|your own name/i);
-    assert.deepEqual(w.pushes(), []);
+    // Slice C (updated on purpose): the agent snapshot is unusable, so the first pass signs as the fallback identity; the remote refuses it
+    await until(h, () => !!h.store.get(key)?.shipHold);
+    assert.match(h.run(key).shipHold!.reason, /did not finish|rejected/i);
+    assert.equal(w.remoteTip(), '');
     const original = h.run(key).commitSha!;
     assert.equal(tgit(h.repoDir, 'log', '-1', '--format=%an', original), 'Conductor');
 
@@ -538,15 +540,14 @@ test('a task graph (several commits, one per task) ships as one range', async ()
 });
 
 test('Retry on a card Ship is holding runs Ship again and does not re-plan it', async () => {
-  const w = await world({ identity: { name: 'Claude Code', email: 'noreply@anthropic.com' } });
+  const w = await world();
   const { h } = w;
   try {
+    writeFileSync(join(h.root, 'reject'), 'x'); // Slice C (updated on purpose): the remote refuses (an identity no longer holds)
     const key = h.issue('Add the greeting');
     await until(h, () => !!h.store.get(key)?.shipHold);
     const before = h.run(key);
-    tgit(h.repoDir, 'config', 'user.name', ADA.name);
-    tgit(h.repoDir, 'config', 'user.email', ADA.email);
-    h.store.update(key, (r) => void (r.shipIdentity = undefined));
+    rmSync(join(h.root, 'reject'));
     await h.engine.retry(key);
     assert.equal(h.run(key).rev, before.rev, 'not re-planned');
     assert.equal(h.run(key).shipHold, undefined);

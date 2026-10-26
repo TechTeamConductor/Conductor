@@ -96,13 +96,14 @@ describe('scanPushRange', () => {
     assert.match(blocked(await scan(r, [base])).reason, /larger than 5 MB/);
   });
 
-  it('over the per-commit patch cap fails closed (truncation)', async () => {
+  it('over the per-commit patch cap fails closed (truncation); Slice C (Reviewer R5, updated on purpose): it now names the file whose change alone is past the cap', async () => {
     const r = makeRepo();
     const base = r.head();
     r.write('lots.txt', 'harmless line\n'.repeat(5000));
     r.commit('lots');
     const x = blocked(await scanPushRange({ repoRoot: r.dir, tip: r.head(), excludeTips: [base], envEntries: [], maxCommitBytes: 1024 }));
-    assert.match(x.reason, /could not complete/);
+    assert.match(x.reason, /lots\.txt \(change too large to scan\)/);
+    assert.deepEqual(x.files, ['lots.txt']);
   });
 
   it('unresolvable tip, exclude tip, option-like revs fail closed', async () => {

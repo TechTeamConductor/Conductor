@@ -2,7 +2,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import { join } from 'node:path';
 import { rm } from 'node:fs/promises';
 import { FINDING, scanTextHit } from '../git/branchscan.ts';
-import { foldRange, hitLines, ownFindings, planFor } from './strip.ts';
+import { foldRange, hitLines, ownFindings, planFor, protectedCommit } from './strip.ts';
 import { randomUUID } from 'node:crypto';
 import type {
   AgentResult, Bug, BugRec, GateComparison, GateDef, GateResult, GateRun, ItemRun, LimitInfo, NextStep, Plan,
@@ -131,7 +131,8 @@ export class Stages {
       runsLimit: (r) => this.runsLimit(r),
       scopeRevertHook: (k, listed) => this.scopeRevertHook(k, listed),
       exemption: (k, plan) => this.exemption(k, plan),
-      land: (k, repoPath, sha) => this.land(k, repoPath, sha),
+      land: (k, repoPath, sha, base) => this.land(k, repoPath, sha, base),
+      markOwn: (k, cwd, base, head) => this.markOwn(k, cwd, base, head),
       callAnalysis: async (k, prompt, role, label) => {
         const called = await this.callReadOnly(k, 'plan', prompt, ITEM_NOTE_SCHEMA, this.run(k).worktree, (j) => validateSchema(ITEM_NOTE_SCHEMA, j), { role, label, defer: true });
         return called.kind === 'ok' ? { kind: 'ok', json: called.json } : { kind: 'stop', hold: called.hold };
@@ -233,13 +234,174 @@ export class Stages {
     });
   }
 
-  /** `mergeOntoCurrent`, remembering every commit it lands (the chain it fast-forwards over, the commit itself, and the resulting tip). */
-  async land(key: string, repoPath: string, sha: string): Promise<Awaited<ReturnType<typeof W.mergeOntoCurrent>>> {
-    const pending = (await gitOk(repoPath, ['rev-list', '--max-count=200', sha, '--not', 'HEAD']).catch(() => '')).split('\n').map((x) => x.trim()).filter(Boolean);
-    const landed = await W.mergeOntoCurrent(repoPath, sha);
-    // `landed.sha` is the commit this build became (itself, or its cherry-pick) and never the checkout's HEAD, which may be the person's own commit
-    if (landed.ok) this.recordLanded(key, [...pending, sha, landed.sha]);
+  /**
+   * `mergeOntoCurrent`, remembering every commit it lands (the chain it fast-forwards over, the commit itself, and the resulting tip).
+   * N14: when it does not land, the person's checkout (branch, HEAD, index and status) is compared with what it was before;
+   * `checkoutChanged` reports a difference. Conductor never repairs the checkout itself.
+   */
+  async land(key: string, repoPath: string, sha: string, from: string | { vetted: readonly string[] }): Promise<Awaited<ReturnType<typeof W.mergeOntoCurrent>> & { checkoutChanged?: boolean }> {
+    // Security C-2: this build's commits are ONLY those from the base its build folder was opened at (never `--not HEAD`: the person may have
+    // reset or amended their branch meanwhile), and only when every one passes the ownership rule. `mergeOntoCurrent` then fast-forwards only
+    // over these, else puts only these on top. A commit the person reset away is never put back, recorded, pushed or re-keyed.
+    const own = await this.ownCommits(key, repoPath, sha, from);
+    const oldHead = (await gitOk(repoPath, ['rev-parse', 'HEAD']).catch(() => '')).trim();
+    const before = await this.checkoutProbe(repoPath);
+    const landed = await W.mergeOntoCurrent(repoPath, sha, { own });
+    // `landed.sha` is the commit this build became (itself, or its copy on top) and never a commit of the person's
+    if (landed.ok) {
+      const made = /^[0-9a-f]{40}$/.test(oldHead) && landed.sha !== sha ? (await gitOk(repoPath, ['rev-list', '--max-count=200', landed.sha, '--not', oldHead]).catch(() => '')).split('\n').map((x) => x.trim()).filter(Boolean) : [];
+      this.recordLanded(key, [...own, ...made, landed.sha]);
+    }
+    else if (before === null || (await this.checkoutProbe(repoPath)) !== before) return { ...landed, checkoutChanged: true };
     return landed;
+  }
+
+  /** C-1/C-2: the commits of `sha` that are this build's own: from its build folder's base and all passing `conductorMade`, or a vetted list. */
+  private async ownCommits(key: string, repoPath: string, sha: string, from: string | { vetted: readonly string[] }): Promise<string[]> {
+    if (typeof from !== 'string') return [...from.vetted];
+    const run = this.run(key);
+    if (!/^[0-9a-f]{40}$/.test(from) || !(await this.conductorMade(repoPath, from, sha, run.rev, run.key))) return [];
+    return (await gitOk(repoPath, ['rev-list', '--max-count=200', sha, '--not', from]).catch(() => '')).split('\n').map((x) => x.trim()).filter((x) => /^[0-9a-f]{40}$/.test(x));
+  }
+
+  /**
+   * Builder self-commits in this run's own build folder (`base..head`, opened by this run) carry no Conductor marker. Before they are landed
+   * they are rebuilt with plumbing (same trees and parents, dates kept) so each carries `<KEY>: ` and this run's marker; a merge is left as
+   * it is (it then fails the ownership rule). Only ever the folder's own range, never a commit of the person's.
+   */
+  async markOwn(key: string, cwd: string, base: string, head: string): Promise<string> {
+    const run = this.run(key);
+    const rows = (await gitOk(cwd, ['rev-list', '--reverse', '--topo-order', '--parents', '--max-count=200', head, '--not', base]).catch(() => '')).split('\n').map((l) => l.trim().split(' ')).filter((x) => x[0]);
+    if (!rows.length || rows.some((r) => r.length !== 2)) return head;
+    const marker = /\n\nBuilt by Conductor \([^)\n]{1,80}\)\. Plan rev (\d{1,6})\.(\n|$)/;
+    // Security C-3: never stamp a commit this run did not make in its own folder. The whole range is refused (head returned unchanged, so the
+    // ownership rule fails and the card re-plans) when any commit is on a branch, remote-tracking branch or tag or the person's HEAD, is
+    // recorded or owned by another run, or already carries another card's key or a marker of another plan revision.
+    const range = rows.map((r) => r[0]!);
+    const personHead = (await gitOk(run.worktree, ['rev-parse', 'HEAD']).catch(() => '')).trim();
+    if (await protectedCommit(cwd, range, personHead)) return head;
+    const others = new Set<string>();
+    for (const r of this.c.store.list()) {
+      if (r.key === run.key) continue;
+      for (const x of [r.commitSha, r.shipSha, r.pushedSha, ...(r.landedShas ?? []), ...(r.unlanded?.shas ?? []), ...(r.graph?.items ?? []).map((i) => i.commitSha)]) if (typeof x === 'string') others.add(x);
+    }
+    for (const c of range) {
+      if (others.has(c)) return head;
+      const msg = (await gitOk(cwd, ['log', '-1', '--format=%B', c]).catch(() => '')).replace(/^\s+/, '');
+      if (/^[A-Za-z][A-Za-z0-9]{0,15}-\d{1,9}:/.test(msg) && !msg.startsWith(`${run.key}: `)) return head;
+      const m = marker.exec(`${msg.replace(/\s+$/, '')}\n`);
+      if (m && (Number(m[1]) < 1 || Number(m[1]) > run.rev || !msg.startsWith(`${run.key}: `))) return head;
+    }
+    let parent = base;
+    let changed = false;
+    for (const [c, p] of rows as [string, string][]) {
+      const f = (await gitOk(cwd, ['log', '-1', '--format=%T%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%B', c])).split('\0');
+      let msg = f.slice(7).join('\0').replace(/\s+$/, '');
+      if (!msg.startsWith(`${run.key}: `)) msg = `${run.key}: ${msg.replace(/^\s+/, '') || 'builder commit'}`;
+      if (!marker.test(`${msg}\n`)) msg = `${msg}\n\nBuilt by Conductor (builder commit). Plan rev ${run.rev}.`;
+      if (!changed && p === parent && `${msg}\n` === `${f.slice(7).join('\0').replace(/\s+$/, '')}\n`) {
+        parent = c;
+        continue;
+      }
+      changed = true;
+      const env = { GIT_AUTHOR_NAME: f[1]!, GIT_AUTHOR_EMAIL: f[2]!, GIT_AUTHOR_DATE: f[3]!, GIT_COMMITTER_NAME: f[4]!, GIT_COMMITTER_EMAIL: f[5]!, GIT_COMMITTER_DATE: f[6]! };
+      const made = await git(cwd, ['-c', 'commit.gpgsign=false', 'commit-tree', f[0]!, '-p', parent, '-F', '-'], { env, input: `${msg}\n` });
+      if (made.code !== 0 || !/^[0-9a-f]{40}$/.test(made.stdout.trim())) return head;
+      parent = made.stdout.trim();
+    }
+    return parent;
+  }
+
+  /** N14: reads the person's checkout as a fingerprint (read only). A field so a unit test can feed a differing state (Reviewer M19). */
+  checkoutProbe: (repoPath: string) => Promise<string | null> = checkoutState;
+
+  /**
+   * S13 (Reviewer B4, Security N14 and R2), Complete auto: the change could not be landed on the person's checkout. It is pinned by
+   * refs/conductor-v2/<KEY>/unlanded (created only if missing; a later fix of THIS card moves it only from the sha it recorded), the
+   * build folder is kept, and verify runs there. Ship pushes it only to a conductor/ name. Dependants wait until it lands or is pushed.
+   * The person's checkout is never touched; a change seen there during the failed landing is reported, never repaired. Per settings parks.
+   */
+  private async notLanded(key: string, repo: RepoConfig, sha: string, buildWt: string, base: string, landed: { detail: string; checkoutChanged?: boolean }): Promise<void> {
+    if (!effectiveRecovery(this.c.cfg())) return this.toNeedsHuman(key, landed.detail, 'build', undefined, undefined, 'landing');
+    const run = this.run(key);
+    // Security C-1: this card's commits are ONLY those from the base the build folder was opened at, and each must pass the Slice B ownership
+    // rule (one parent, this run's marker, this card's key, owned by no other run). Never `--not HEAD`: the person may have reset, amended or
+    // switched branches meanwhile, and their commits must never be claimed. Anything else: nothing is pinned, the card is planned again.
+    if (!/^[0-9a-f]{40}$/.test(base) || !(await this.conductorMade(repo.path, base, sha, run.rev, run.key))) {
+      return this.toNeedsHuman(key, `${landed.detail}; the commits to keep could not all be shown to be this run's own, so nothing is pinned`, 'build', undefined, undefined, 'unclassified');
+    }
+    const ref = unlandedRef(run.key);
+    const prev = run.unlanded?.ref === ref && /^[0-9a-f]{40}$/.test(run.unlanded.sha) ? run.unlanded.sha : ZERO_SHA;
+    const pin = await git(repo.path, ['update-ref', '-m', `conductor ${run.key} not landed`, ref, sha, prev]);
+    if (pin.code !== 0) return this.toNeedsHuman(key, `${landed.detail}; the commit could not be pinned`, 'build', undefined, undefined, 'landing');
+    const chain = (await gitOk(repo.path, ['rev-list', '--max-count=200', sha, '--not', base]).catch(() => '')).split('\n').map((x) => x.trim()).filter((x) => /^[0-9a-f]{40}$/.test(x));
+    const secrets = this.c.secretsFor(run);
+    const text = `Not landed on your checkout (${landed.detail}). Kept as ${ref} with its build folder; verified there. ${this.c.shipEffective() ? 'Ship pushes it only to a conductor/ branch' : 'It lands by itself once your branch can take it'}; cards that depend on this one wait until then.${landed.checkoutChanged ? ' Your checkout changed while Conductor tried to land it; Conductor did not repair it, check it yourself.' : ''}`;
+    this.patch(key, (r) => {
+      const shas = new Set([...(r.unlanded?.shas ?? []), ...chain, sha]);
+      r.unlanded = { sha, shas: [...shas].slice(-500), folder: buildWt, ref, at: this.c.clock.now() };
+      r.commitSha = sha;
+      r.commitNote = undefined;
+      r.strip = undefined;
+      r.stripNote = undefined;
+      r.next = 'verify';
+      r.history.push({ ts: this.c.clock.now(), text: truncate(redact(text, secrets), 600) });
+      Effects.enqueue(r, `unlanded:${sha}`, { kind: 'comment', payload: { body: `🤖 **Not landed on your checkout** — ${text}` } }, secrets);
+    });
+    this.note(key, 'build', redact(text, secrets));
+    await this.c.effects.flush(key).catch(() => undefined);
+  }
+
+  /** Land `sha` or, when that fails (or the card already has a change that is not landed), pin it (S13). Returns the landed commit, or null. */
+  private async landOrPin(key: string, repo: RepoConfig, sha: string, buildWt: string, base: string): Promise<string | null> {
+    if (this.run(key).unlanded && effectiveRecovery(this.c.cfg())) {
+      // a fix of a change that is not landed is never cherry-picked on its own (it would leave the earlier commits behind): it moves the pin
+      await this.notLanded(key, repo, sha, buildWt, base, { detail: 'the earlier change of this card is not landed yet' });
+      return null;
+    }
+    const landed = await this.land(key, repo.path, sha, base);
+    if (landed.ok) return landed.sha;
+    await this.notLanded(key, repo, sha, buildWt, base, landed);
+    return null;
+  }
+
+  /** S13: the change was landed or pushed: delete the pin (only while it still points at this commit) and the kept build folder. */
+  async releaseUnlanded(repo: RepoConfig, u: { sha: string; folder: string; ref: string }): Promise<void> {
+    await git(repo.path, ['update-ref', '-d', u.ref, u.sha]);
+    await W.removeDetachedBuild(repo.path, u.folder).catch(() => undefined);
+  }
+
+  /**
+   * S13 when Ship does not push this repository: try landing again (no agent). A fast-forward, or a single commit picked on top. Otherwise it
+   * waits and tries again (2, 5, 15, then every 60 minutes). Never touches a checkout that is not on a branch or has colliding changes.
+   */
+  async retryLanding(key: string): Promise<void> {
+    const run = this.run(key);
+    const u = run.unlanded;
+    if (!u || run.status !== 'ready' || run.pushedAt) return;
+    const repo = this.repo(run);
+    const ff = (await git(repo.path, ['merge-base', '--is-ancestor', 'HEAD', u.sha])).code === 0;
+    // Security C-1: a fast-forward only over this card's vetted commits (never a commit the person reset or amended away); otherwise only
+    // when the card's single commit is picked on top
+    const between = (await gitOk(repo.path, ['rev-list', '--max-count=501', u.sha, '--not', 'HEAD']).catch(() => '')).split('\n').map((x) => x.trim()).filter(Boolean);
+    const vetted = new Set(u.shas);
+    const safe = between.length === 0 || (between.length <= 500 && (ff ? between.every((x) => vetted.has(x)) : between.filter((x) => vetted.has(x)).length === 1 && between.includes(u.sha)));
+    const landed = safe ? await this.land(key, repo.path, u.sha, { vetted: u.shas }) : null;
+    if (!landed || !landed.ok) {
+      this.patch(key, (r) => {
+        if (!r.unlanded) return;
+        const tries = (r.unlanded.tries ?? 0) + 1;
+        r.unlanded.tries = tries;
+        r.unlanded.nextAt = this.c.clock.now() + Rec.BACKOFF_MIN[Math.min(Rec.BACKOFF_MIN.length - 1, tries - 1)]! * 60_000;
+      });
+      return;
+    }
+    this.patch(key, (r) => {
+      r.commitSha = landed.sha;
+      r.unlanded = undefined;
+      r.history.push({ ts: this.c.clock.now(), text: `Landed on your checkout now (${landed.sha.slice(0, 7)}); the pin and its build folder are removed.` });
+    });
+    await this.releaseUnlanded(repo, u).catch(() => undefined);
   }
 
   /** The agent-run budget of a run: a task graph scales it with the amount of work (never past the hard ceiling). */
@@ -1067,7 +1229,7 @@ export class Stages {
         case 'auth': // not signed in: another attempt cannot help — say how to sign in (the message carries the exact command)
         case 'spawn':
           return stop({ type: 'human', reason: res.error ?? 'agent could not start', origin: run.next, ladder: 'agent_start' });
-        case 'isolation': // may follow a spawn (an added account folder): never a transient wait, the ladder keeps it on a placeholder (A2)
+        case 'isolation': // may follow a spawn (an added account folder): never a transient wait (A2): it gets the generic R-fresh
           return stop({ type: 'human', reason: res.error ?? 'agent could not start', origin: run.next });
         case 'max_turns':
           if (!retried) {
@@ -1519,7 +1681,7 @@ export class Stages {
     // crash window: a commit exists beyond what we recorded ⇒ the builder had finished
     const head = await gitOk(run.worktree, ['rev-parse', 'HEAD']).catch(() => '');
     const known = run.commitSha ?? run.baseSha;
-    if (head && head !== known && head !== run.baseSha && head !== run.crashSkip && !(await this.hasUncommitted(run.worktree))) {
+    if (head && head !== known && head !== run.baseSha && head !== run.crashSkip && !run.unlanded && !(await this.hasUncommitted(run.worktree))) {
       // Security B-4: adopt only commits THIS run made (one parent each, this run's "Built by Conductor (...). Plan rev N." marker). Anything
       // else (a person's commit after a crash) is never adopted, recorded or pushed: the range is remembered as seen and the card plans again.
       if (!(await this.conductorMade(run.worktree, known, head, run.rev, run.key))) {
@@ -1659,7 +1821,8 @@ export class Stages {
     // A commit hook rejects the commit and leaves the files uncommitted. The next attempt continues in that same directory. So does a secret
     // strip (Slice B): the builder fixes file:line in the same folder, whose base is the tip it was opened at.
     const reuse = (!!run.commitNote || !!run.strip) && existsSync(buildWt);
-    const tip = reuse && run.strip ? run.strip.base : personTip;
+    // S13: a card whose change is not landed builds its fix on top of that change (never on the person's tip without it)
+    const tip = reuse && run.strip ? run.strip.base : run.unlanded && effectiveRecovery(cfg) ? run.unlanded.sha : personTip;
     try {
     if (!reuse) await W.openDetachedBuild(repo, buildWt, tip);
     const out = await runBuild({
@@ -1706,9 +1869,9 @@ export class Stages {
         if (this.scheduleFixtureRewrite(key, out.reason)) return;
         if (out.code === 'setup') this.patch(key, (r) => void (r.agentRuns = Math.max(0, r.agentRuns - 1))); // nothing started: no run spent
         if (effectiveRecovery(cfg) && (out.code === 'commit_guard' || (out.code === 'secret' && out.sha))) {
-          // Slice B: strip and fold BEFORE landing (never a placeholder wait)
+          // Slice B: strip and fold BEFORE landing
           const st = await this.stripSecrets(key, { buildWt, base: tip, ...(out.guard ? { guard: out.guard } : {}), ...(out.sha ? { sha: out.sha } : {}) });
-          if (st.kind === 'land') return await this.landStripped(key, repo, run, st.sha, st.text);
+          if (st.kind === 'land') return await this.landStripped(key, repo, run, st.sha, st.text, buildWt, tip);
           return;
         }
         return this.toNeedsHuman(key, out.reason, 'build', undefined, undefined, Rec.heldCode(out.code));
@@ -1731,18 +1894,20 @@ export class Stages {
             if (this.scheduleFixtureRewrite(key, selfProblem.text)) return;
             if (effectiveRecovery(cfg) && selfProblem.kind === 'secret') {
               const st = await this.stripSecrets(key, { buildWt, base: tip, sha: headNow });
-              if (st.kind === 'land') return await this.landStripped(key, repo, run, st.sha, st.text);
+              if (st.kind === 'land') return await this.landStripped(key, repo, run, st.sha, st.text, buildWt, tip);
               return;
             }
             return this.toNeedsHuman(key, selfProblem.text, 'build', undefined, undefined, selfProblem.kind === 'scope' ? 'scope' : 'secret');
           }
           const selfScope = await this.fastPathScopeProblem(run, plan, headNow);
           if (selfScope) return this.toNeedsHuman(key, selfScope, 'build', undefined, undefined, 'scope');
-          const landed = await this.land(key, repo.path, headNow);
-          if (!landed.ok) return this.toNeedsHuman(key, landed.detail, 'build', undefined, undefined, 'landing'); // S13: Slice C
+          // C-2: the builder's own commits in this run's folder get this run's key and marker before landing (never the person's)
+          const marked = await this.markOwn(key, buildWt, tip, headNow);
+          const landedSha = await this.landOrPin(key, repo, marked, buildWt, tip);
+          if (!landedSha) return; // S13: pinned and verified in its build folder (Complete auto), or stopped
           this.note(key, 'build', 'The builder committed its own work — keeping it and moving on to verification.');
           this.patch(key, (r) => {
-            r.commitSha = landed.sha;
+            r.commitSha = landedSha;
             r.commitNote = undefined;
             r.next = 'verify';
           });
@@ -1777,15 +1942,15 @@ export class Stages {
           const extra = out.files.filter((f) => !planSet.has(f));
           if (extra.length) return this.toNeedsHuman(key, `This fast-path change touched files the plan did not list: ${extra.slice(0, 6).join(', ')}. They were not merged onto the current branch.`, 'build', undefined, undefined, 'scope');
         }
-        const landed = await this.land(key, repo.path, out.sha);
-        if (!landed.ok) return this.toNeedsHuman(key, landed.detail, 'build', undefined, undefined, 'landing'); // S13: Slice C
+        const landedSha = await this.landOrPin(key, repo, out.sha, buildWt, tip);
+        if (!landedSha) return; // S13: pinned and verified in its build folder (Complete auto), or stopped
         this.patch(key, (r) => {
-          r.commitSha = landed.sha;
+          r.commitSha = landedSha;
           r.commitNote = undefined;
           r.strip = undefined;
           r.stripNote = undefined;
           r.next = 'verify';
-          r.history.push({ ts: this.c.clock.now(), text: `Build ${run.loop}: ${out.files.length} file(s) committed (${landed.sha.slice(0, 7)})` });
+          r.history.push({ ts: this.c.clock.now(), text: `Build ${run.loop}: ${out.files.length} file(s) committed (${landedSha.slice(0, 7)})` });
         });
         this.refreshContextSoon(key);
         return;
@@ -1793,8 +1958,8 @@ export class Stages {
     } finally {
       const after = this.run(key);
       const keep = (!!after.commitNote || !!after.strip) && after.next === 'build' && after.status !== 'needs_human' && !Rec.waiting(after); // a ladder wait drops the folder like a park
-      // a tampered folder that had to be kept (D5) is never removed
-      if (!keep && !(after.keptBuildFolders ?? []).includes(buildWt)) await W.removeDetachedBuild(repo.path, buildWt).catch(() => undefined);
+      // a tampered folder that had to be kept (D5), and the folder of a change that is not landed (S13), are never removed here
+      if (!keep && !(after.keptBuildFolders ?? []).includes(buildWt) && after.unlanded?.folder !== buildWt) await W.removeDetachedBuild(repo.path, buildWt).catch(() => undefined);
       release();
     }
   }
@@ -1879,7 +2044,7 @@ export class Stages {
       for (const n of hitLines(text, entries)) places.push(`${h.file}:${n}`);
     }
     if (places.length) return fixTask([...new Set(places)], [], []);
-    const pl = await planFor(o.buildWt, own.hits, entries, { message: `${run.key}: Conductor build (message replaced: it contained a secret-looking value)`, name: 'Conductor', email: 'conductor@localhost' });
+    const pl = await planFor(o.buildWt, own.hits, entries, { message: `${run.key}: Conductor build (message replaced: it contained a secret-looking value)\n\nBuilt by Conductor (secret strip). Plan rev ${run.rev}.`, name: 'Conductor', email: 'conductor@localhost' });
     if (!pl.ok) return fresh(pl.why);
     const personHead = (await gitOk(run.worktree, ['rev-parse', 'HEAD']).catch(() => '')).trim();
     if (!/^[0-9a-f]{40}$/.test(personHead)) return fresh('Your checked-out commit could not be read, so Conductor rewrites nothing.'); // Security B-1: fail closed
@@ -1895,22 +2060,23 @@ export class Stages {
   }
 
   /** Land a commit the strip produced (or found clean) exactly like a normal build commit. */
-  private async landStripped(key: string, repo: RepoConfig, run: Run, sha: string, text: string): Promise<void> {
-    const landed = await this.land(key, repo.path, sha);
-    if (!landed.ok) {
+  private async landStripped(key: string, repo: RepoConfig, run: Run, sha: string, text: string, buildWt: string, base: string): Promise<void> {
+    // C-2: a builder's own commits in the folder (a stripped self-commit) get this run's key and marker before landing
+    const landedSha = await this.landOrPin(key, repo, await this.markOwn(key, buildWt, base, sha), buildWt, base);
+    if (!landedSha) {
       this.patch(key, (r) => {
         r.strip = undefined;
         r.stripNote = undefined;
       });
-      return this.toNeedsHuman(key, landed.detail, 'build', undefined, undefined, 'landing'); // S13: Slice C
+      return;
     }
     this.patch(key, (r) => {
-      r.commitSha = landed.sha;
+      r.commitSha = landedSha;
       r.commitNote = undefined;
       r.strip = undefined;
       r.stripNote = undefined;
       r.next = 'verify';
-      r.history.push({ ts: this.c.clock.now(), text: `Build ${run.loop}: committed (${landed.sha.slice(0, 7)}). ${text}` });
+      r.history.push({ ts: this.c.clock.now(), text: `Build ${run.loop}: committed (${landedSha.slice(0, 7)}). ${text}` });
     });
     this.note(key, 'build', text);
     this.refreshContextSoon(key);
@@ -1922,7 +2088,7 @@ export class Stages {
     const others = new Set<string>();
     for (const r of this.c.store.list()) {
       if (r.key === key) continue;
-      for (const x of [r.commitSha, r.shipSha, r.pushedSha, ...(r.landedShas ?? []), ...(r.graph?.items ?? []).map((i) => i.commitSha)]) if (typeof x === 'string') others.add(x);
+      for (const x of [r.commitSha, r.shipSha, r.pushedSha, ...(r.landedShas ?? []), ...(r.unlanded?.shas ?? []), ...(r.graph?.items ?? []).map((i) => i.commitSha)]) if (typeof x === 'string') others.add(x);
     }
     const subjectOk = (msg: string): boolean => msg.startsWith(`${key}: `);
     const listed = await git(cwd, ['rev-list', '--parents', '--max-count=201', to, '--not', from]);
@@ -2070,14 +2236,16 @@ export class Stages {
     const plan = this.c.store.readArtifact<Plan | null>(key, `plan-${run.rev}.json`, null);
     if (!plan) return this.toNeedsHuman(key, 'The approved plan is missing; re-planning is needed.', 'plan', undefined, undefined, 'plan_missing');
 
+    // S13 (Reviewer B4.3): a change that is not landed is verified in its own kept build folder, never in a checkout that lacks it
+    const vdir = await this.verifyDir(key, repo);
     // 1) deterministic gates (ground truth), compared against the baseline by failure set
-    await this.reinstallIfLockChanged(key, 'verify');
+    await this.reinstallIfLockChanged(key, 'verify', vdir);
     const baseline = this.c.store.readArtifact<GateRun | null>(key, 'baseline.json', null);
     let current: GateRun = { at: this.c.clock.now(), sha: run.commitSha ?? '', results: [] };
     let comparison: GateComparison = { regressions: [], preExisting: [], unverified: [], passed: [] };
     let unverifiedWhy: string | undefined;
     if (repo.gates.length) {
-      current = await this.runAllGates(key, repo, repo.gates);
+      current = await this.runAllGates(key, repo, repo.gates, vdir);
       if (this.c.signal(key).aborted) return;
       comparison = G.compareGates(baseline, current);
       if (comparison.unverified.length) unverifiedWhy = `Gate(s) already failing before the change with unparseable output — regressions cannot be excluded: ${comparison.unverified.join(', ')}`;
@@ -2094,7 +2262,7 @@ export class Stages {
     });
 
     // 2) the diff the verifier reads
-    const diff = await W.diffAgainst(run.worktree, run.baseSha);
+    const diff = await W.diffAgainst(vdir, run.baseSha);
     if (diff.files.length === 0) {
       if (effectiveHeal(cfg, 'empty_attempt', run.emptyRetries)) {
         // the empty-attempt budget is shared with the build stage: one more build, then stuck
@@ -2111,7 +2279,7 @@ export class Stages {
     }
     this.c.store.writeArtifact(key, 'diffstat.txt', diff.stat);
     try {
-      safeWriteInside(run.worktree, '.conductor/diff.patch', diff.patch);
+      safeWriteInside(vdir, '.conductor/diff.patch', diff.patch);
     } catch {
       /* non-fatal */
     }
@@ -2128,11 +2296,21 @@ export class Stages {
       diffStat: truncate(diff.stat, 4000),
       diffPath: '.conductor/diff.patch',
     });
-    const called = await this.callReadOnly(key, 'verify', prompt, VERDICT_SCHEMA, run.worktree, (j) => validateSchema(VERDICT_SCHEMA, j));
+    const called = await this.callReadOnly(key, 'verify', prompt, VERDICT_SCHEMA, vdir, (j) => validateSchema(VERDICT_SCHEMA, j));
     if (called.kind === 'stop') return;
     const verdict = called.json as Verdict;
     this.c.store.writeArtifact(key, `verdict-${run.loop}.json`, verdict);
     await this.decide(key, plan, verdict, comparison, diff.stat);
+  }
+
+  /** Where verify runs: the checkout, or (S13) the kept build folder of a change that is not landed, re-opened at that commit if needed. */
+  private async verifyDir(key: string, repo: RepoConfig): Promise<string> {
+    const run = this.run(key);
+    const u = run.unlanded;
+    if (!u || u.sha !== run.commitSha || !effectiveRecovery(this.c.cfg())) return run.worktree;
+    const head = existsSync(u.folder) ? (await gitOk(u.folder, ['rev-parse', 'HEAD']).catch(() => '')).trim() : '';
+    if (head !== u.sha || (await this.hasUncommitted(u.folder))) await W.openDetachedBuild(repo, u.folder, u.sha);
+    return u.folder;
   }
 
   private renderGates(baseline: GateRun | null, current: GateRun, cmp: GateComparison, defs: GateDef[]): string {
@@ -2374,4 +2552,19 @@ export class Stages {
   }
   static sha256 = sha256;
   static fmt = fmtDuration;
+}
+
+const ZERO_SHA = '0'.repeat(40);
+/** S13 (Security R2): the pin of a change that is not landed, inside v2's own namespace. Never a push source (Ship pushes by sha). */
+export const unlandedRef = (key: string): string => `${W.REF_PREFIX}${key}/unlanded`;
+
+/** N14: the person's checkout as a fingerprint (branch, HEAD, the index entries and `status`), or null when it cannot be read. Read only. */
+async function checkoutState(repoPath: string): Promise<string | null> {
+  const parts: string[] = [];
+  for (const args of [['symbolic-ref', '--quiet', 'HEAD'], ['rev-parse', '--verify', '--quiet', 'HEAD'], ['ls-files', '--stage', '-z'], ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all']]) {
+    const r = await git(repoPath, args, { maxBytes: 16 * 1024 * 1024 }).catch(() => null);
+    if (!r || r.stdoutTruncated) return null;
+    parts.push(`${r.code}\0${r.stdout}`);
+  }
+  return sha256(parts.join('\u0001'));
 }

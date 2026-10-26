@@ -41,13 +41,13 @@ export type RecoveryCode =
   | 'loop_limit' // S18 (fresh)
   | 'setup' // S11: builder eligibility, guard setup, git settings unreadable, commit failed (git errors): a wait
   | 'secret' // S7, S11 secret / commit guard, S12 secret: Slice B
-  | 'landing' // S13: landing onto the checkout failed: Slice C
+  | 'landing' // S13 in a task graph (a single task is pinned and pushed to conductor/ instead): R-wait, then the task is built again on the tip
   | 'plan_secret' // Slice B: the plan says it includes a secret value (re-plan)
   | 'secret_unstripped' // Slice B: two strips did not remove a secret (R-fresh)
   | 'unclassified'; // a stop no call site named (fresh, the generic recovery)
 
-/** transient = R-wait (A1). The other classes are handled by later slices; until then they wait on a placeholder (see `PLACEHOLDER`). */
-export type RecoveryClass = 'transient' | 'switch' | 'fresh' | 'secret' | 'ship' | 'tamper' | 'cancel';
+/** transient = R-wait, switch = R-switch then R-fresh, fresh = R-fresh (R-split from the 2nd), tamper = D5, cancel = the run stops quietly. Every class has a rung (Slice C removed the last waiting-only class). */
+export type RecoveryClass = 'transient' | 'switch' | 'fresh' | 'tamper' | 'cancel';
 
 export interface RecoveryHistory {
   ts: number;
@@ -86,13 +86,11 @@ export interface RunRecovery {
   lastReason: string;
   /** What stopped the card: redacted and capped. Kept so a switch to Per settings can park with it. */
   reason: string;
-  /** True while the class has no recovery step yet (A2/A3): the check never passes, so no agent runs, and the card is not parked. */
-  placeholder: boolean;
   /** Last 20 entries, fixed sentences only. */
   history: RecoveryHistory[];
   /**
    * A gate that runs BEFORE the stop's own rung: `resolver_cap` = the resolver was refused only by its hourly cap. The stop keeps its own
-   * `code` and class; when the cap clears the gate is dropped and the code's own check decides (a placeholder stays a placeholder).
+   * `code` and class; when the cap clears the gate is dropped and the code's own check decides.
    */
   gate?: 'resolver_cap';
   /** S24 only: the person's restart that the guard deferred, replayed as it was asked once the hour is over. */
@@ -137,8 +135,8 @@ const CLASS: Readonly<Record<RecoveryCode, RecoveryClass>> = Object.freeze({
   backup_failed: 'fresh',
   loop_limit: 'fresh',
   setup: 'transient',
-  secret: 'fresh', // Slice B: a secret is stripped before landing; what reaches the ladder anyway gets R-fresh (no placeholder)
-  landing: 'ship',
+  secret: 'fresh', // Slice B: a secret is stripped before landing; what reaches the ladder anyway gets R-fresh
+  landing: 'transient', // Slice C: a graph task's landing waits, then the task is built again on the current tip
   plan_secret: 'fresh',
   secret_unstripped: 'fresh',
   unclassified: 'fresh',
@@ -175,17 +173,12 @@ const REASON: Readonly<Record<RecoveryCode, string>> = Object.freeze({
   loop_limit: 'The build and verify loop used its budget. Conductor plans it again.',
   setup: 'Conductor could not set up a safe build (git settings, the guard or the commit). It checks again by itself.',
   secret: 'A secret-looking value was found. Conductor plans the card again (credentials are referenced by name only).',
-  landing: 'The change could not be landed on your checkout. This card waits for the landing step (not built yet: Slice C). No agent runs on it.',
+  landing: 'A task could not be landed on your checkout. Conductor waits, then builds that task again on the current tip of your branch.',
   plan_secret: 'The plan said it includes a secret value. Conductor plans it again; credentials are referenced only by their environment or config name.',
   secret_unstripped: 'A secret-looking value could not be removed in two tries. Conductor plans the card again.',
   unclassified: 'This step stopped. Conductor plans it again.',
 });
 
-// SLICE C PLACEHOLDER (the only one left after Slice B): a failed landing (S13, push to the fallback) waits here with a fixed reason. Its
-// check never passes, so no agent starts and the card is never parked. A secret is stripped before landing (Slice B, `stripSecrets`) and,
-// when that cannot be done, gets R-fresh. Every other class has its own rung: transient = R-wait, switch = R-switch then R-fresh, fresh = R-fresh (R-split from the
-// 2nd), tamper = D5, cancel = the run stops quietly.
-export const PLACEHOLDER: ReadonlySet<RecoveryClass> = new Set<RecoveryClass>(['ship']); // Slice B removed the secret placeholder
 
 /** R-fresh cooldown before fresh start n (0-based): 0, 30 min, 2 h, 6 h, then 24 h repeating (N3). */
 export const COOLDOWN_MIN: readonly number[] = Object.freeze([0, 30, 120, 360, 1440]);
@@ -215,7 +208,6 @@ export function freshStarted(prev: RunRecovery | undefined, o: { now: number; co
     nextAt: o.now,
     since: o.now,
     lastReason: o.text,
-    placeholder: false,
     history: [...base.history, { ts: o.now, rung: 'fresh' as const, code: o.code, text: o.text }].slice(-HISTORY_CAP),
   };
 }
@@ -241,6 +233,8 @@ const RESUMABLE: ReadonlySet<NextStep> = new Set<NextStep>(['plan', 'plan_review
 export const resumable = (s: NextStep | undefined): s is NextStep => !!s && RESUMABLE.has(s);
 
 export const classOf = (code: RecoveryCode): RecoveryClass => CLASS[code] ?? 'fresh';
+/** Every ladder code (Slice C: the table test walks them all). */
+export const CODES: readonly RecoveryCode[] = Object.freeze(Object.keys(CLASS) as RecoveryCode[]);
 export const reasonFor = (code: RecoveryCode): string => REASON[code] ?? REASON.unclassified;
 
 /** The ladder code for an envelope `held` outcome (code constants only). Tamper and pre-start isolation are routed before this. */
@@ -278,7 +272,6 @@ export function stepped(prev: RunRecovery | undefined, o: { code: RecoveryCode; 
     since: o.now,
     lastReason: text,
     reason: prev?.reason ?? '',
-    placeholder: PLACEHOLDER.has(cls),
     history: [...(prev?.history ?? []), { ts: o.now, rung: 'switch' as const, code: o.code, text }].slice(-HISTORY_CAP),
     ...(avoid.length ? { avoid: avoid.slice(-AVOID_CAP) } : {}),
   };
@@ -334,7 +327,7 @@ export function delayFor(code: RecoveryCode, attempts: number, freshStarts = 0):
 
 /**
  * The cause a call site named (`cause`, code-set) or the ladder code it passed. Never parsed from the reason: an unnamed stop is
- * `unclassified` (a placeholder wait), so no wording can turn a stop into a transient wait.
+ * `unclassified` (R-fresh), so no wording can turn a stop into a transient wait.
  */
 export function codeFor(ladder: RecoveryCode | undefined, cause: string | undefined): RecoveryCode {
   if (ladder && ladder !== 'resolver_cap' && Object.hasOwn(CLASS, ladder)) return ladder; // resolver_cap is a gate only
@@ -360,7 +353,6 @@ export function enter(prev: RunRecovery | undefined, o: { code: RecoveryCode; or
     since: o.now,
     lastReason,
     reason: o.reason.slice(0, 600),
-    placeholder: PLACEHOLDER.has(cls),
     history: [...(prev?.history ?? []), { ts: o.now, rung: 'wait' as const, code: o.code, text: lastReason }].slice(-HISTORY_CAP),
     ...(o.code === 'restart_guard' && o.restart ? { restart: o.restart } : {}),
     ...(o.gate === 'resolver_cap' ? { gate: o.gate } : {}),
@@ -414,7 +406,6 @@ export function sanitizeRecovery(raw: unknown): RunRecovery | undefined {
     since: num(x.since) ?? nextAt,
     lastReason: reasonFor(gate ?? code),
     reason: str(x.reason, 600),
-    placeholder: PLACEHOLDER.has(cls),
     history: (Array.isArray(x.history) ? x.history : [])
       .filter((h): h is Record<string, unknown> => !!h && typeof h === 'object' && typeof (h as any).code === 'string' && Object.hasOwn(CLASS, (h as any).code) && num((h as any).ts) !== null)
       .map((h) => ({ ts: h.ts as number, rung: h.rung === 'switch' ? ('switch' as const) : h.rung === 'fresh' ? ('fresh' as const) : ('wait' as const), code: h.code as RecoveryCode, text: reasonFor(h.code as RecoveryCode) }))

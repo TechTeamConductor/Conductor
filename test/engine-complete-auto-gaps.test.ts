@@ -442,11 +442,13 @@ test('item 4 / S10: Conductor stopping during a Ship-hold resolve leaves the car
 
 // ───────────────────────────── item 6: no push starvation ─────────────────────────────
 test('T9: a Ship hold in its retry wait does not block agent jobs in the repository', async () => {
-  const h = await harness('complete-auto', { remote: true, identity: false });
+  // Slice C (updated on purpose): a missing identity no longer holds (D4 fallback identity); an unreachable remote is the hold here
+  const h = await harness('complete-auto', { remote: true });
   try {
+    git(h.repoDir, 'remote', 'set-url', 'origin', join(h.root, 'missing.git'));
     const a = h.issue('First');
     await until(h, () => !!h.store.get(a)?.shipHold);
-    assert.match(h.run(a).shipHold!.reason, /No git name and email/);
+    assert.match(h.run(a).shipHold!.reason, /Could not look up the remote/);
     assert.equal(h.run(a).shipHold!.kind, 'other');
     const b = h.issue('Second');
     await until(h, () => h.store.get(b)?.status === 'ready');
@@ -473,9 +475,10 @@ test('code review R3 / SC2: when Ship itself throws, a fixed-reason hold of kind
 
 test('C3: a card Ship holds again on every retry blocks new builds in its repository for at most one Ship attempt', async () => {
   const clock = new TestClock();
-  const h = await harness('complete-auto', { remote: true, identity: false, clock });
+  const h = await harness('complete-auto', { remote: true, clock });
   let release: () => void = () => undefined;
   try {
+    git(h.repoDir, 'remote', 'set-url', 'origin', join(h.root, 'missing.git')); // Slice C: an unreachable remote (an identity no longer holds)
     const a = h.issue('First');
     await until(h, () => !!h.store.get(a)?.shipHold);
     clock.advance(3 * 60_000); // the hold's retry wait is over: A is due for Ship again
@@ -486,9 +489,12 @@ test('C3: a card Ship holds again on every retry blocks new builds in its reposi
     assert.equal(h.store.get(b)?.status, 'queued', 'the gate holds new jobs while a card waits for Ship');
     release();
     await engine.shipWorker;
-    await h.engine.tick(); // Ship runs for A and holds it again (refreshed): A is in its retry wait, so B starts in this same tick
+    await h.engine.tick(); // Ship runs for A and holds it again (refreshed): A is in its retry wait
     await h.engine.idle();
     assert.equal(h.run(a).shipHold!.at, clock.now(), 'Ship held A again (its hold is refreshed)');
+    // Slice C (updated on purpose): this hold is found after git calls (an unreachable remote), not synchronously like the old identity
+    // hold, so B starts on the tick right after that one Ship attempt
+    await h.engine.tick();
     assert.notEqual(h.store.get(b)?.status, 'queued', 'B was held for one Ship attempt only');
     await until(h, () => h.store.get(b)?.status === 'ready');
   } finally {

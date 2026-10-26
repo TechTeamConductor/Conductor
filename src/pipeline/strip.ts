@@ -176,7 +176,7 @@ export async function planFor(cwd: string, hits: readonly Hit[], entries: readon
  */
 export async function shipExcludeEdits(
   repoRoot: string,
-  ctx: { commits: string[]; files: string[]; range: string[] },
+  ctx: { commits: string[]; files: string[]; range: string[]; unscannable?: string[] },
   entries: readonly ScanEnvEntry[],
 ): Promise<{ edits: FixtureEdits | null; dropped: string[]; kept: string[] }> {
   const range = ctx.range.filter((x) => SHA_RE.test(x));
@@ -194,8 +194,10 @@ export async function shipExcludeEdits(
   const target: Record<string, string | null> = {};
   const dropped: string[] = [];
   const kept: string[] = [];
+  const unscannable = new Set(ctx.unscannable ?? []);
   for (const p of real) {
-    const atTip = (await exists(repoRoot, tip, p)) ? await show(repoRoot, tip, p) : null;
+    // Reviewer R5: a file too large to scan is never kept from the tip (it would be too large again): it is pushed as it was before
+    const atTip = !unscannable.has(p) && (await exists(repoRoot, tip, p)) ? await show(repoRoot, tip, p) : null;
     if (atTip !== null && !scanTextHit(atTip, entries)) {
       target[p] = atTip; // the tip is clean: every pushed commit carries the fixed content, the card's edits included
       kept.push(p);
