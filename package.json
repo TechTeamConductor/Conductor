@@ -39,7 +39,7 @@
     "check:workflows": "node scripts/check-workflows.ts"
   },
   "devDependencies": {
-    "@types/node": "^22.10.0",
+    "@types/node": "^22.20.7",
     "typescript": "^5.9.0"
   }
 }
