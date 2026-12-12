@@ -1,0 +1,20 @@
+[package]
+name = "mkfastpdf-cli"
+description = "Command-line PDF text extraction built on mkfastpdf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories = ["command-line-utilities", "text-processing"]
+readme = "../../README.md"
+
+[[bin]]
+name = "mkfastpdf"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+mkfastpdf.workspace = true

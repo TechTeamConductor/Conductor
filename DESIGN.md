@@ -1,4 +1,4 @@
-# fastpdf: design
+# mkfastpdf: design
 
 Goal: the most-used text call, `page.get_text()`, done at least 10× faster than the standard full-featured extractor, in the lightest package possible, callable from Python.
 
@@ -29,7 +29,7 @@ Comparisons against other extractors are in `README.md`.
 
 ## 2. The inversion
 
-A conventional extractor models the page and then reads text off the model. **fastpdf streams the bytes and never models the page.**
+A conventional extractor models the page and then reads text off the model. **mkfastpdf streams the bytes and never models the page.**
 
 - **No font programs.** Advances come from the font dict's `/Widths` (or `/W` for CID fonts), which the PDF already provides. Characters map through `/ToUnicode`, else `/Encoding` + `/Differences` glyph names, else the standard encodings. A font rasteriser is never needed.
 - **No per-char objects.** Text is written straight into one output buffer. Only the current pen position and the previous glyph end are kept to decide on space and newline.
@@ -71,8 +71,8 @@ Inflate is a separate rival: **own inflate** vs **a system compression library v
 ## 6. Python surface (small subset)
 
 ```python
-import fastpdf
-doc = fastpdf.open("file.pdf")
+import mkfastpdf
+doc = mkfastpdf.open("file.pdf")
 doc.page_count, len(doc)
 doc[i].get_text()          # one page
 doc.get_text_all()         # all pages, one native call (fastest path)

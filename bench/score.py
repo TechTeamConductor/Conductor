@@ -1,6 +1,11 @@
-"""Word-level accuracy of fastpdf output vs a reference text file.
+#!/usr/bin/env python3
+"""Word-level accuracy of mkfastpdf output vs a reference text file.
 Both sides: NFKC, split on whitespace, multiset compare. Usage: score.py ours.txt ref.txt"""
-import sys, unicodedata, collections
+import collections
+import sys
+import unicodedata
+
+
 def words(p):
     t = unicodedata.normalize("NFKC", open(p, encoding="utf-8", errors="replace").read())
     return collections.Counter(t.split())

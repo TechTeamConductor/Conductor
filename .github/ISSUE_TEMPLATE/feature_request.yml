@@ -1,0 +1,13 @@
+name: Feature request
+description: Something mkfastpdf should do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you are trying to do
+    validations: { required: true }
+  - type: textarea
+    id: shape
+    attributes:
+      label: What you would like it to look like

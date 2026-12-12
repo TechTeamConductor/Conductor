@@ -1,10 +1,10 @@
-# fastpdf: results
+# mkfastpdf: results
 
 Workspace: 2 cores, x86-64. All times are the median of 5–9 runs and cover open + text of every page, single thread unless stated. Comparisons with other extractors are in `README.md`.
 
 ## Speed
 
-| File | Pages | Size | **fastpdf** |
+| File | Pages | Size | **mkfastpdf** |
 |---|---|---|---|
 | textbook.pdf (dense text) | 625 | 2.6 MB | **68 ms** |
 | mega.pdf (514 real PDFs merged) | 1,493 | 27 MB | **157 ms** |
@@ -26,8 +26,8 @@ From Python (the way a user calls it): textbook 72 ms, mega 166 ms, novato 20 ms
 | victorville (CAD) | 98.64% | 99.66% |
 | novato (CAD) | 93.39% | 98.68% |
 
-- The textbook residue is a reference-text artefact: it emits raw control byte 0x1B for the "ff" ligature in Type3 bitmap fonts, and fastpdf reports that glyph as unmapped instead.
-- On the CAD sets, the main difference is dimension strings. fastpdf keeps `13'-4"` as one word, and the reference text splits it into `13 ' - 4 "`. fastpdf also splits letter-spaced titles ("J O R D A N") by its 0.15 em rule. The reference is not ground truth.
+- The textbook residue is a reference-text artefact: it emits raw control byte 0x1B for the "ff" ligature in Type3 bitmap fonts, and mkfastpdf reports that glyph as unmapped instead.
+- On the CAD sets, the main difference is dimension strings. mkfastpdf keeps `13'-4"` as one word, and the reference text splits it into `13 ' - 4 "`. mkfastpdf also splits letter-spaced titles ("J O R D A N") by its 0.15 em rule. The reference is not ground truth.
 - Unmapped glyphs are counted and returned (`page.unmapped`), never guessed into wrong letters.
 
 ## Robustness
@@ -36,7 +36,7 @@ All 523 real PDFs on this system gave 0 crashes, 0 hangs and 0 caught page panic
 
 ## Footprint
 
-| | fastpdf |
+| | mkfastpdf |
 |---|---|
 | Library | 514 KB shared library, 0 crate dependencies |
 | Peak memory, textbook | 13 MB |

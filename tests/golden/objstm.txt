@@ -1,0 +1,61 @@
+Page 1 of the plain test document
+The quick brown fox jumps over the lazy dog
+Total (net): 42 + 7 = 49
+Kerning works
+Hello World
+Page 2 of the plain test document
+The quick brown fox jumps over the lazy dog
+Total (net): 42 + 7 = 49
+Kerning works
+Hello World
+Page 3 of the plain test document
+The quick brown fox jumps over the lazy dog
+Total (net): 42 + 7 = 49
+Kerning works
+Hello World
+Page 4 of the plain test document
+The quick brown fox jumps over the lazy dog
+Total (net): 42 + 7 = 49
+Kerning works
+Hello World
+Page 5 of the plain test document
+The quick brown fox jumps over the lazy dog
+Total (net): 42 + 7 = 49
+Kerning works
+Hello World
+Page 6 of the plain test document
+The quick brown fox jumps over the lazy dog
+Total (net): 42 + 7 = 49
+Kerning works
+Hello World
+Page 7 of the plain test document
+The quick brown fox jumps over the lazy dog
+Total (net): 42 + 7 = 49
+Kerning works
+Hello World
+Page 8 of the plain test document
+The quick brown fox jumps over the lazy dog
+Total (net): 42 + 7 = 49
+Kerning works
+Hello World
+Page 9 of the plain test document
+The quick brown fox jumps over the lazy dog
+Total (net): 42 + 7 = 49
+Kerning works
+Hello World
+Page 10 of the plain test document
+The quick brown fox jumps over the lazy dog
+Total (net): 42 + 7 = 49
+Kerning works
+Hello World
+Page 11 of the plain test document
+The quick brown fox jumps over the lazy dog
+Total (net): 42 + 7 = 49
+Kerning works
+Hello World
+Page 12 of the plain test document
+The quick brown fox jumps over the lazy dog
+Total (net): 42 + 7 = 49
+Kerning works
+Hello World
+

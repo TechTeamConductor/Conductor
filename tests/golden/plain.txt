@@ -1,0 +1,16 @@
+Page 1 of the plain test document
+The quick brown fox jumps over the lazy dog
+Total (net): 42 + 7 = 49
+Kerning works
+Hello World
+Page 2 of the plain test document
+The quick brown fox jumps over the lazy dog
+Total (net): 42 + 7 = 49
+Kerning works
+Hello World
+Page 3 of the plain test document
+The quick brown fox jumps over the lazy dog
+Total (net): 42 + 7 = 49
+Kerning works
+Hello World
+

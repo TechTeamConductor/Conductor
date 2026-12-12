@@ -3,8 +3,22 @@ __pycache__/
 .venv/
 
 # test PDFs and reference texts derived from them (third-party drawings, never pushed)
-corpus/
+/corpus/
 
 # private notes, comparison scripts and results (name other libraries; never pushed)
 private/
 .claude/
+
+# fuzzing output
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+
+# build output
+dist/
+*.so
+*.dylib
+*.pyd
+.DS_Store
+.env
+*.pem

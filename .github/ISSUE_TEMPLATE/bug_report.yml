@@ -1,0 +1,25 @@
+name: Bug report
+description: Wrong, missing or garbled text, a crash or a hang
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you expected and what you got. For wrong text, the exact words that differ.
+    validations: { required: true }
+  - type: textarea
+    id: file
+    attributes:
+      label: A file that shows it
+      description: Attach a PDF you may share, or describe how it was made. Do not attach private documents.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `mkfastpdf --version` or `python -c "import mkfastpdf; print(mkfastpdf.__version__)"`
+    validations: { required: true }
+  - type: input
+    id: platform
+    attributes:
+      label: Operating system and Python version
