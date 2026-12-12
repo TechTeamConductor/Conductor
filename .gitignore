@@ -1,0 +1,10 @@
+target/
+__pycache__/
+.venv/
+
+# test PDFs and reference texts derived from them (third-party drawings, never pushed)
+corpus/
+
+# private notes, comparison scripts and results (name other libraries; never pushed)
+private/
+.claude/
