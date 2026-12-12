@@ -373,7 +373,11 @@ impl Doc {
         let o = lx.parse()?;
         if let Obj::Dict(d) = &o {
             lx.skip_ws();
-            if self.data[lx.p..].starts_with(b"stream") {
+            if self
+                .data
+                .get(lx.p..)
+                .is_some_and(|r| r.starts_with(b"stream"))
+            {
                 let mut s = lx.p + 6;
                 if self.data.get(s) == Some(&b'\r') {
                     s += 1;

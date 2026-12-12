@@ -69,18 +69,18 @@ impl<'a> Bits<'a> {
     fn refill(&mut self) {
         if self.pos + 8 <= self.src.len() {
             let w = u64::from_le_bytes(self.src[self.pos..self.pos + 8].try_into().unwrap());
-            self.buf |= w << self.cnt;
-            self.pos += ((63 - self.cnt) >> 3) as usize;
+            self.buf |= w.wrapping_shl(self.cnt);
+            self.pos += (63u32.wrapping_sub(self.cnt) >> 3) as usize;
             self.cnt |= 56;
         } else {
             while self.cnt <= 56 {
                 if self.pos < self.src.len() {
-                    self.buf |= (self.src[self.pos] as u64) << self.cnt;
+                    self.buf |= (self.src[self.pos] as u64).wrapping_shl(self.cnt);
                     self.pos += 1;
                 } else {
                     self.over += 1;
                 }
-                self.cnt += 8;
+                self.cnt = self.cnt.wrapping_add(8);
             }
         }
     }
