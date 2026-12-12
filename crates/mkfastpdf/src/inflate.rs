@@ -374,3 +374,4 @@ pub fn inflate(src: &[u8]) -> Vec<u8> {
     inflate_raw_into(src, &mut out);
     out
 }
+// dry-run marker
