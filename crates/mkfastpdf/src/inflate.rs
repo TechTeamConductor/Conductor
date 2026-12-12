@@ -88,7 +88,7 @@ impl<'a> Bits<'a> {
     fn take(&mut self, n: u32) -> u32 {
         let v = (self.buf & ((1u64 << n) - 1)) as u32;
         self.buf >>= n;
-        self.cnt -= n;
+        self.cnt = self.cnt.wrapping_sub(n); // truncated input may underflow; `over` reports it
         v
     }
     #[inline(always)]
@@ -97,7 +97,7 @@ impl<'a> Bits<'a> {
         if e != 0 {
             let l = (e & 15) as u32;
             self.buf >>= l;
-            self.cnt -= l;
+            self.cnt = self.cnt.wrapping_sub(l); // truncated input may underflow; `over` reports it
             return Some(e >> 4);
         }
         // slow canonical walk
@@ -107,7 +107,7 @@ impl<'a> Bits<'a> {
             let count = h.count[len as usize] as i32;
             if code - count < first {
                 self.buf >>= len;
-                self.cnt -= len;
+                self.cnt = self.cnt.wrapping_sub(len); // truncated input may underflow; `over` reports it
                 return h.symbol.get((index + (code - first)) as usize).copied();
             }
             index += count;
@@ -374,4 +374,3 @@ pub fn inflate(src: &[u8]) -> Vec<u8> {
     inflate_raw_into(src, &mut out);
     out
 }
-// dry-run marker

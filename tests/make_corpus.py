@@ -84,15 +84,15 @@ class Pdf:
         rows = bytearray()
         for n in range(xref_num + 1):
             if n == 0:
-                rows += bytes([0, 0, 0, 0])
+                rows += bytes(7)
             elif n in offs or n == xref_num:
                 off = len(out) if n == xref_num else offs[n]
-                rows += bytes([1]) + off.to_bytes(2, "big") + bytes([0])
+                rows += bytes([1]) + off.to_bytes(4, "big") + bytes(2)
             else:
-                rows += bytes([2]) + stm_num.to_bytes(2, "big") + bytes([packed.index(n)])
+                rows += bytes([2]) + stm_num.to_bytes(4, "big") + packed.index(n).to_bytes(2, "big")
         xdata = zlib.compress(bytes(rows))
         xoff = len(out)
-        out += (f"{xref_num} 0 obj\n<< /Type /XRef /Size {xref_num + 1} /W [1 2 1] /Root 1 0 R /Filter /FlateDecode /Length {len(xdata)} >>\nstream\n").encode()
+        out += (f"{xref_num} 0 obj\n<< /Type /XRef /Size {xref_num + 1} /W [1 4 2] /Root 1 0 R /Filter /FlateDecode /Length {len(xdata)} >>\nstream\n").encode()
         out += xdata + b"\nendstream\nendobj\n"
         out += f"startxref\n{xoff}\n%%EOF\n".encode()
         return bytes(out)
