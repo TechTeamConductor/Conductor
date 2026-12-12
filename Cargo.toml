@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/mkfastpdf", "crates/mkfastpdf-cli", "python"]
 
 [workspace.package]
-version = "0.1.0" # x-release-please-version
+version = "0.2.0" # x-release-please-version
 edition = "2021"
 rust-version = "1.75"
 license = "MIT OR Apache-2.0"
@@ -14,7 +14,7 @@ keywords = ["pdf", "text-extraction", "parser", "fast"]
 categories = ["parser-implementations", "text-processing"]
 
 [workspace.dependencies]
-mkfastpdf = { version = "0.1.0", path = "crates/mkfastpdf" } # x-release-please-version
+mkfastpdf = { version = "0.2.0", path = "crates/mkfastpdf" } # x-release-please-version
 
 [profile.release]
 opt-level = 3
